@@ -1,10 +1,40 @@
 import os
+import shutil
+import stat
+import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 import maintenance as m
+
+
+def later():
+    """Two weeks from now, everything made by a test is old."""
+    return patch.object(m.time, "time", return_value=time.time() + 2*m.WEEK)
+
+
+def only(root, kind="temp", **options):
+    return patch.object(m, "places", return_value=[m.Place(kind, "test", root, **options)])
+
+
+PING = Path(os.environ["SystemRoot"])/"System32"/"PING.EXE"
+
+
+def run(program, folder):
+    return subprocess.Popen([program, "-n", "60", "127.0.0.1"], cwd=folder, stdout=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def delete_key(key):
+    for name in m.subkeys(m.USER, key):
+        delete_key(key + "\\" + name)
+    try:
+        m.reg.DeleteKey(m.USER, key)
+    except FileNotFoundError:
+        pass
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -13,7 +43,7 @@ class MaintenanceTests(unittest.TestCase):
         for name in ("..", ".", "../other", "D:/docs", "C:other", "name.", "nul", m.FILE_SUMMARY):
             self.assertIsNone(m.folder_path(root, name))
         for path in (root, root/"Windows"/"System32", root/"Users", root/"Program Files",
-                     root/"$Recycle.Bin", Path.home(), Path(m.__file__).parent):
+                     root/"$Recycle.Bin", Path.home(), Path(m.__file__).parent, *m.personal_folders()):
             with self.assertRaises(ValueError):
                 m.folder_stamp(path)
 
@@ -80,70 +110,209 @@ class MaintenanceTests(unittest.TestCase):
                     m.remove_folder(target, m.folder_stamp(target), 0, 0, permanent=permanent)
             self.assertEqual((outside/"keep.txt").read_bytes(), b"keep")
 
+    def test_delete_reaches_readonly_and_very_long_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root/"repository"
+            objects = target/"objects"
+            objects.mkdir(parents=True)
+            (objects/"ab").write_bytes(b"git")
+            deep = m.raw(target)
+            for _ in range(12):
+                deep += "\\a folder with a longer name"
+                os.mkdir(deep)
+            for path in (deep + "\\index.js", m.raw(target) + "\\nul"):
+                with open(path, "wb") as file:
+                    file.write(b"js")
+            self.assertGreater(len(deep), 300)
+            os.chmod(objects/"ab", stat.S_IREAD)
+            subprocess.run(["attrib", "+r", str(objects)], check=True)
+            self.assertTrue(m.remove_folder(target, m.folder_stamp(target), 7, 3, permanent=True))
+            self.assertEqual(os.listdir(root), [])
+
+    def test_folder_with_an_open_file_is_not_half_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve()/"project"
+            target.mkdir()
+            for name in ("a.txt", "b.txt", "c.txt"):
+                (target/name).write_bytes(b"1")
+            with open(target/"b.txt", "rb"), self.assertRaisesRegex(ValueError, "아무것도 지우지"):
+                m.remove_folder(target, m.folder_stamp(target), 3, 3, permanent=True)
+            self.assertEqual(len(os.listdir(target)), 3)
+
     def test_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder, only(Path(folder)):
+            root = Path(folder)
+            keep, changed, delete = [root / name for name in ("keep.HWP", "changed.png", "delete.zip")]
+            for p in (keep, changed, delete):
+                p.write_text("test")
+            self.assertEqual(m.scan(), ([], 0))
+            with later():
+                rows, skipped = m.scan()
+                self.assertEqual((len(rows), skipped), (2, 0))
+                changed.write_text("edited")
+                self.assertEqual(m.clean(rows), (1, 4))
+                self.assertTrue(keep.exists() and changed.exists() and not delete.exists())
+
+    def test_read_only_file_goes_and_running_program_stays(self):
+        with tempfile.TemporaryDirectory() as folder, only(Path(folder)), later():
+            readonly, program = Path(folder)/"readonly.bin", Path(folder)/"program.exe"
+            readonly.write_bytes(b"1234")
+            os.chmod(readonly, stat.S_IREAD)
+            shutil.copy(PING, program)
+            process = run(program, None)
+            try:
+                rows, _ = m.scan()
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(m.clean(rows), (1, 4))
+                self.assertEqual(os.listdir(folder), ["program.exe"])
+            finally:
+                process.kill()
+                process.wait()
+
+    def test_folders_go_completely_or_not_at_all(self):
+        with tempfile.TemporaryDirectory() as folder, only(Path(folder)):
+            root = Path(folder)
+            names = "unused", "changed", "document", "open", "loaded", "working"
+            for name in names:
+                (root/name/"sub").mkdir(parents=True)
+                (root/name/"sub"/"data.bin").write_bytes(b"1234")
+                (root/name/"readme.txt").write_bytes(b"12")
+            os.chmod(root/"unused"/"readme.txt", stat.S_IREAD)
+            (root/"document"/"sub"/"보고서.hwp").write_bytes(b"1")
+            program = root/"loaded"/"sub"/"program.exe"
+            shutil.copy(PING, program)
+            started = [run(program, folder), run(PING, root/"working"/"sub")]
+            try:
+                with later(), open(root/"open"/"sub"/"data.bin", "rb"):
+                    rows, _ = m.scan()
+                    self.assertEqual({path.name for _, path, _ in rows}, set(names) - {"document"})
+                    (root/"changed"/"new.txt").write_bytes(b"1")
+                    self.assertEqual(m.clean(rows), (1, 6))
+            finally:
+                for process in started:
+                    process.kill()
+                    process.wait()
+            self.assertEqual(set(os.listdir(root)), set(names) - {"unused"})
+            for name in set(names) - {"unused"}:
+                self.assertTrue((root/name/"sub"/"data.bin").exists() and (root/name/"readme.txt").exists(), name)
+
+    def test_recent_change_deep_inside_keeps_the_folder(self):
+        with tempfile.TemporaryDirectory() as folder, only(Path(folder)), later():
+            data = Path(folder)/"app"/"cache"/"data.bin"
+            data.parent.mkdir(parents=True)
+            data.write_bytes(b"1")
+            self.assertEqual(len(m.scan()[0]), 1)
+            os.utime(data, (time.time() - 3600, time.time() - 3600))
+            self.assertEqual(m.scan(), ([], 0))
+
+    def test_only_offered_names_are_deleted(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with patch.object(m, "ROOTS", {root: {".tmp"}}):
-                keep, changed, delete = [root / name for name in ("keep.txt", "changed.tmp", "delete.tmp")]
-                for p in (keep, changed, delete):
-                    p.write_text("test")
-                self.assertEqual(m.scan()[0], [])
-                with patch.object(m.time, "time", return_value=time.time() + 2*m.WEEK):
-                    rows, skipped = m.scan()
-                    self.assertEqual((len(rows), skipped), (2, 0))
-                    changed.write_text("edited")
-                    self.assertEqual(m.clean(rows), (1, 4))
-                    self.assertTrue(keep.exists() and changed.exists() and not delete.exists())
+            for name in ("Cache", "Bookmarks"):
+                (root/name).mkdir()
+                (root/name/"data").write_bytes(b"1")
+            with only(root, "cache", names=("Cache",), age=0):
+                rows, _ = m.scan()
+                self.assertEqual([path.name for _, path, _ in rows], ["Cache"])
+                place, path, stamp = rows[0]
+                other = root/"Bookmarks"
+                self.assertEqual(m.clean([(place, other, m.candidate(other, place)),
+                                          (place, root/"Cache"/"data", stamp)]), (0, 0))
+                self.assertEqual(m.clean(rows), (1, 1))
+            self.assertEqual(os.listdir(root), ["Bookmarks"])
 
     def test_locked_replaced_and_linked(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, only(Path(folder)) as places, later():
             root = Path(folder)
-            locked = root / "locked.tmp"
-            linked = root / "linked.tmp"
-            replaced = root / "replaced.tmp"
+            locked, linked, replaced = [root / name for name in ("locked.tmp", "linked.tmp", "replaced.tmp")]
             for p in (locked, linked, replaced):
                 p.write_bytes(b"test")
             os.link(linked, root / "alias.tmp")
-            with patch.object(m, "ROOTS", {root: {".tmp"}}), \
-                    patch.object(m.time, "time", return_value=time.time() + 2*m.WEEK):
-                rows, _ = m.scan()
-                self.assertEqual(len(rows), 2)
-                stamp = m.candidate(replaced, root)
-                replaced.rename(root / "old")
-                replaced.write_bytes(b"test")
-                os.utime(replaced, ns=(stamp[1], stamp[1]))
-                self.assertFalse(m.delete_checked(replaced, stamp))
-                with locked.open("rb"):
-                    self.assertEqual(m.clean(rows), (0, 0))
-                self.assertTrue(locked.exists() and replaced.exists() and linked.exists())
+            rows, _ = m.scan()
+            self.assertEqual(len(rows), 2)
+            stamp = m.candidate(replaced, places.return_value[0])
+            replaced.rename(root / "old")
+            replaced.write_bytes(b"test")
+            os.utime(replaced, ns=(stamp[1], stamp[1]))
+            self.assertFalse(m.delete_checked(replaced, stamp))
+            with locked.open("rb"):
+                self.assertEqual(m.clean(rows), (0, 0))
+            self.assertTrue(locked.exists() and replaced.exists() and linked.exists())
 
-    def test_startup_roundtrip(self):
-        import uuid
-        base = "Software\\WinCheckTest_" + uuid.uuid4().hex
-        reg = m.reg
-        with patch.object(m, "RUN", base + "A"), patch.object(m, "BACKUP", base + "B"):
-            expected = ("%TEMP%\\example.exe", reg.REG_EXPAND_SZ)
-            try:
-                with reg.CreateKey(reg.HKEY_CURRENT_USER, m.RUN) as k:
-                    reg.SetValueEx(k, "example", 0, expected[1], expected[0])
-                m.move_entry("example", expected, False)
-                self.assertEqual(m.entries(m.RUN), {})
-                self.assertEqual(m.entries(m.BACKUP)["example"], expected)
-                with reg.CreateKey(reg.HKEY_CURRENT_USER, m.RUN) as k:
-                    reg.SetValueEx(k, "example", 0, reg.REG_SZ, "changed")
-                    with self.assertRaises(ValueError):
-                        m.move_entry("example", expected, True)
-                    self.assertEqual(reg.QueryValueEx(k, "example")[0], "changed")
-                    reg.DeleteValue(k, "example")
-                m.move_entry("example", expected, True)
-                self.assertEqual(m.entries(m.RUN)["example"], expected)
-                self.assertEqual(m.entries(m.BACKUP), {})
-            finally:
-                for key in (m.RUN, m.BACKUP):
-                    try:
-                        reg.DeleteKey(reg.HKEY_CURRENT_USER, key)
-                    except FileNotFoundError:
-                        pass
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.base = "Software\\WinCheckTest_" + uuid.uuid4().hex
+        self.addCleanup(delete_key, self.base)
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        menu = Path(self.folder.name)/m.START_MENU
+        menu.mkdir(parents=True)
+        (menu/"Link app.lnk").write_bytes(b"link")
+        (menu/"desktop.ini").write_bytes(b"")
+        for change in (patch.multiple(m, SHARED=Path(self.folder.name)/"none", **{name: f"{self.base}\\{name}" for name in (
+                "RUN", "RUN32", "APPROVED", "STORE", "BACKUP")}), patch.dict(os.environ, APPDATA=self.folder.name)):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def put(self, key, name, value, kind=m.reg.REG_SZ):
+        with m.reg.CreateKey(m.USER, key) as handle:
+            m.reg.SetValueEx(handle, name, 0, kind, value)
+
+    def state(self):
+        return {app.name: app.on for app in m.start_apps()}
+
+    def test_shows_and_uses_the_switch_of_windows(self):
+        for name in ("Never touched", "Off in Task Manager", "On in Task Manager"):
+            self.put(m.RUN, name, "app.exe")
+        self.put(m.APPROVED + "\\Run", "off in task manager", b"\3" + bytes(11), m.reg.REG_BINARY)
+        self.put(m.APPROVED + "\\Run", "On in Task Manager", b"\2" + bytes(11), m.reg.REG_BINARY)
+        family = r"\SystemAppData\Vendor.Chat_abc\Start"
+        self.put(m.STORE + r"\Repository\Packages\Vendor.Chat_1.0_x64__abc", "DisplayName", "Store chat")
+        self.put(m.STORE + family, "State", 2, m.reg.REG_DWORD)
+        self.put(m.STORE + r"\SystemAppData\Removed.App_abc\Start", "State", 2, m.reg.REG_DWORD)
+        self.assertEqual(self.state(), {"Never touched": True, "Off in Task Manager": False, "On in Task Manager": True,
+                                        "Link app": True, "Store chat": True})
+        for wanted in (False, True):
+            for app in m.start_apps():
+                m.set_start_app(app, wanted)
+            self.assertEqual(set(self.state().values()), {wanted})
+            self.assertEqual(len(self.state()), 5)
+            self.assertEqual(dict((n, v) for n, v, _ in m.values(m.USER, m.STORE + family))["State"], 2 if wanted else 1)
+        self.assertEqual(len(m.entries(m.RUN)), 3)
+        self.assertEqual({len(data) for _, data, _ in m.values(m.USER, m.APPROVED + "\\Run")}, {12})
+
+    def test_changed_entry_is_left_alone(self):
+        self.put(m.RUN, "Demo", "old.exe")
+        app = next(app for app in m.start_apps() if app.name == "Demo")
+        self.put(m.RUN, "Demo", "new.exe")
+        with self.assertRaises(ValueError):
+            m.set_start_app(app, False)
+        self.assertTrue(self.state()["Demo"])
+
+    def test_needs_administrator(self):
+        app = m.StartApp("Demo", "store", m.USER, m.STORE, "", "State", (), True)
+        with patch.object(m.reg, "OpenKey", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "관리자"):
+                m.set_start_app(app, False)
+
+    def test_entries_paused_by_an_earlier_version_come_back(self):
+        expected = "%TEMP%\\example.exe", m.reg.REG_EXPAND_SZ
+        self.put(m.BACKUP, "example", *expected)
+        self.put(m.APPROVED + "\\Run", "example", b"\3" + bytes(11), m.reg.REG_BINARY)
+        app = next(app for app in m.start_apps() if app.name == "example")
+        self.assertEqual((app.source, app.on), ("paused", False))
+        self.put(m.RUN, "example", "changed")
+        self.assertTrue(all(app.source != "paused" for app in m.start_apps()))
+        with self.assertRaises(ValueError):
+            m.set_start_app(app, True)
+        self.assertEqual(m.entries(m.RUN)["example"][0], "changed")
+        with m.reg.OpenKey(m.USER, m.RUN, 0, m.reg.KEY_SET_VALUE) as key:
+            m.reg.DeleteValue(key, "example")
+        m.set_start_app(app, True)
+        self.assertEqual((m.entries(m.RUN), m.entries(m.BACKUP)), ({"example": expected}, {}))
+        self.assertTrue(self.state()["example"])
 
 
 if __name__ == "__main__":

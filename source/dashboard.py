@@ -19,6 +19,8 @@ PATHS = {
     "bin": "M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7",
     "check": "M4 12l5 5L20 6",
     "close": "M5 5l14 14 M19 5L5 19",
+    "tune": "M4 7h9 M17 7h3 M15 5v4 M4 12h3 M11 12h9 M9 10v4 M4 17h10 M18 17h2 M16 15v4",
+    "shield": "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6Z",
 }
 
 MARK = """<rect width="24" height="24" rx="7" fill="#4559e7"/>
@@ -138,7 +140,7 @@ class SpaceBar(QStyledItemDelegate):
 
 def sidebar(window, frame):
     pane = QFrame(objectName="side")
-    pane.setFixedWidth(158)
+    pane.setFixedWidth(170)
     frame.addWidget(pane)
     nav = QVBoxLayout(pane)
     nav.setContentsMargins(10, 18, 10, 15)
@@ -154,8 +156,8 @@ def sidebar(window, frame):
     window.page_name = QLabel(objectName="brand")
     buttons = {}
     pages = [("빠른 정리", "home"), ("파일 정리", "file"), ("시작 앱", "start"),
-             ("메모리", "ram"), ("드라이브", "drive")]
-    for index in (0, 1, 4, 3, 2):
+             ("메모리", "ram"), ("드라이브", "drive"), ("Windows 최적화", "tune")]
+    for index in (0, 5, 1, 4, 3, 2):
         title, symbol = pages[index]
         if index in (1, 3):
             nav.addSpacing(9)
@@ -242,42 +244,45 @@ def home(window):
         options.setSpacing(1)
         header = QHBoxLayout()
         header.setSpacing(10)
-        heading = QLabel("앱 작업" if index else "삭제할 파일", objectName="heading")
+        heading = QLabel("앱과 Windows" if index else "파일 정리", objectName="heading")
         header.addWidget(heading)
         if index:
             header.addStretch()
-            header.addWidget(QLabel("직접 선택한 앱에만 적용", objectName="small"))
+            header.addWidget(QLabel("선택한 것만 적용합니다", objectName="small"))
         else:
             window.heading = heading
-            header.addWidget(QLabel("7일 이상 지난 파일", objectName="small"))
             header.addStretch()
+            window.admin_link = link("시스템 파일도 찾기", window.reopen_as_admin)
+            window.admin_link.setIcon(icon("shield", "#394fcb"))
+            window.admin_link.setToolTip("Windows 임시 폴더와 오류 덤프까지 찾으려면 관리자 권한이 필요합니다.")
+            header.addWidget(window.admin_link)
             header.addWidget(link("전체 파일 보기  ›", lambda: window.view_group("")))
         options.addLayout(header)
         options.addSpacing(4)
         if not index:
             window.groups = {}
             window.views = {}
-            for ext, title, description in [(".tmp","임시 파일","앱이 작업 중 만든 파일"),
-                                            (".log","로그 파일","작업 및 오류 기록"),
-                                            (".dmp","오류 덤프","앱 중단 원인 분석 자료")]:
+            for kind, title, description in [("temp", "임시 파일", "7일 넘게 바뀌지 않은 파일과 폴더"),
+                                             ("cache", "브라우저 캐시", "브라우저를 닫은 뒤에 지울 수 있습니다"),
+                                             ("report", "오류 기록", "앱이나 Windows가 멈췄을 때 남은 파일")]:
                 line = QHBoxLayout()
                 check = QCheckBox(title)
                 check.setFixedWidth(120)
                 check.setCursor(Qt.PointingHandCursor)
-                check.clicked.connect(lambda checked, key=ext: window.select_group(key, checked))
+                check.clicked.connect(lambda checked, key=kind: window.select_group(key, checked))
                 line.addWidget(check)
                 line.addWidget(QLabel(description, objectName="muted"), 1)
                 detail = QLabel("검사 중", objectName="small")
                 line.addWidget(detail)
-                view = link("", lambda _, key=ext: window.view_group(key))
+                view = link("", lambda _, key=kind: window.view_group(key))
                 view.setIcon(icon("next"))
                 view.setAccessibleName(title + " 목록 보기")
                 view.setToolTip(title + " 목록 보기")
                 view.setFixedSize(30, 30)
                 line.addWidget(view)
                 options.addLayout(line, 1)
-                window.groups[ext] = check, detail
-                window.views[ext] = view
+                window.groups[kind] = check, detail
+                window.views[kind] = view
         else:
             window.action_links = {}
             for attr, label, tab in [("trim", "RAM 줄이기", 3), ("close_choice", "앱 닫기", 3),
@@ -310,7 +315,50 @@ def home(window):
                     window.trim_note = summary
                 else:
                     window.close_list = summary
+            line = QHBoxLayout()
+            setup = link(" Windows 설정", lambda: window.tabs.setCurrentIndex(5))
+            setup.setObjectName("setup")
+            setup.setFixedWidth(120)
+            setup.setIcon(icon("tune", "#5165d8"))
+            line.addWidget(setup)
+            window.tune_summary = QLabel("확인 중", objectName="muted")
+            window.tune_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            line.addWidget(window.tune_summary, 1)
+            line.addWidget(link("설정 보기  ›", lambda: window.tabs.setCurrentIndex(5)))
+            options.addLayout(line, 1)
         layout.addWidget(panel, 1)
+
+
+def setting_row(title, note, state, action, callback, badge="", alert=False):
+    row = QFrame(objectName="setting")
+    line = QHBoxLayout(row)
+    line.setContentsMargins(14, 8, 12, 9)
+    line.setSpacing(12)
+    text = QVBoxLayout()
+    text.setSpacing(3)
+    line.addLayout(text, 1)
+    head = QHBoxLayout()
+    head.setSpacing(7)
+    head.addWidget(QLabel(title, objectName="strong"))
+    if badge:
+        head.addWidget(QLabel(badge, objectName="alert" if alert else "badge"))
+    head.addStretch()
+    text.addLayout(head)
+    hint = QLabel(note, objectName="small")
+    hint.setWordWrap(True)
+    text.addWidget(hint)
+    if state:
+        line.addWidget(QLabel(state, objectName="value"))
+    if action:
+        press = QPushButton(action)
+        press.setCursor(Qt.PointingHandCursor)
+        press.setFixedWidth(104)
+        press.setAccessibleName(f"{title} {action}")
+        press.clicked.connect(callback)
+        line.addWidget(press)
+    else:
+        line.addSpacing(116)
+    return row
 
 
 STYLE = """
@@ -327,6 +375,11 @@ QLabel#logo {font:bold 19px 'Segoe UI';letter-spacing:-0.5px;color:#18223b}
 QFrame#side {background:#fff;border-right:1px solid #e3e7f0}
 QFrame#stats {background:#f3f6fb;border-radius:11px}
 QFrame#panel {background:white;border:1px solid #e1e6f0;border-radius:14px}
+QFrame#setting {background:transparent;border:none;border-bottom:1px solid #eff1f6}
+QScrollArea {background:white;border:1px solid #e1e6f0;border-radius:10px}
+QWidget#settings {background:white}
+QLabel#badge {background:#e7ecff;color:#3a4fcb;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:bold}
+QLabel#alert {background:#fdebee;color:#b9314c;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:bold}
 QFrame#modes {background:#e7ebf6;border-radius:10px}
 QFrame#modes QPushButton {background:transparent;border:1px solid transparent;color:#4f5d79;padding:6px 11px}
 QFrame#modes QPushButton:hover {background:#f2f5ff}
@@ -345,7 +398,7 @@ QPushButton:hover,QComboBox:hover {background:#f0f3ff;border-color:#aab4e9}
 QPushButton:pressed {background:#dee5ff}
 QPushButton#primary {background:#4154dc;color:white;border:1px solid #4154dc;padding:8px 14px}
 QPushButton#primary:hover {background:#2e40c6}
-QPushButton#nav {background:transparent;text-align:left;border:0;padding:0 10px;height:39px;color:#414d67;font-weight:bold}
+QPushButton#nav {background:transparent;text-align:left;border:0;padding:0 3px 0 10px;height:39px;color:#414d67;font-weight:bold}
 QPushButton#nav:hover {background:#f2f5fa}
 QPushButton#nav:checked {background:#eaf0ff;color:#354bd1}
 QPushButton#run {background:white;color:#3748c4;border:0;font-size:14px;padding:12px 19px;border-radius:10px}
@@ -370,5 +423,10 @@ QTableWidget::item {padding:4px;border-bottom:1px solid #eff1f6}
 QHeaderView::section {background:#e9edf6;padding:8px 5px;border:none;font-weight:bold;color:#45516c;font-size:12px}
 QComboBox QAbstractItemView {background:white;color:#202c49;selection-background-color:#e9eeff;selection-color:#243ba9}
 QProgressBar {background:#e6ebf7;border:none;border-radius:4px}
+QScrollBar:vertical {background:transparent;width:11px;margin:2px}
+QScrollBar::handle:vertical {background:#cbd3e4;border-radius:3px;min-height:34px}
+QScrollBar::handle:vertical:hover {background:#a9b5d0}
+QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0}
+QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent}
 QToolTip {background:#152241;color:white;border:none;padding:5px}
 """
