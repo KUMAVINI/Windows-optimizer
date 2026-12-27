@@ -392,7 +392,7 @@ class Dashboard(QWidget):
         self.app_rows = []
         self.counters = {}
         self.used = 0
-        layout = self.page("드라이브", "어떤 폴더가 공간을 많이 쓰는지 확인하세요. 분석 중에는 파일을 삭제하지 않습니다.")
+        layout = self.page("드라이브", "분석 결과에서 폴더를 한 번 누르면 삭제할 수 있고, 두 번 누르면 안으로 들어갑니다.")
         panel = QFrame(objectName="panel")
         layout.addWidget(panel)
         capacity = QVBoxLayout(panel)
@@ -422,7 +422,13 @@ class Dashboard(QWidget):
         self.folder.setTextFormat(Qt.PlainText)
         self.folder.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         path_bar.addWidget(self.folder, 1)
-        self.enter = button(path_bar, "선택 폴더 분석", self.open_selected)
+        self.enter = button(path_bar, "하위 분석", self.open_selected)
+        self.folder_delete = button(path_bar, "폴더 삭제…", self.delete_selected_folder)
+        self.folder_delete.setObjectName("danger")
+        self.folder_delete.setIcon(dashboard.icon("bin", "#b9314c"))
+        self.space_rows = []
+        self.space_stamps = {}
+        self.space_summary = ""
         self.space = table(layout, ["폴더", "파일 수", "파일 용량", "비중"], 0)
         self.space.setItemDelegateForColumn(3, dashboard.SpaceBar(self.space))
         self.space.setColumnWidth(2, 111)
@@ -444,6 +450,7 @@ class Dashboard(QWidget):
             tip.addWidget(widget)
         layout.addWidget(self.drive_tip, 1)
         self.space_total = QLabel(objectName="muted")
+        self.space_total.setTextFormat(Qt.PlainText)
         self.space_total.setWordWrap(True)
         layout.addWidget(self.space_total)
         bottom = QHBoxLayout()
@@ -590,17 +597,81 @@ class Dashboard(QWidget):
         self.open_folder(path)
 
     def descend(self, row, column):
-        name = self.space.item(row, 0).text()
-        if self.folder_path and name != "현재 폴더의 파일" and Path(name).name == name and name != "..":
-            self.open_folder(self.folder_path / name)
+        if self.folder_path and 0 <= row < len(self.space_rows):
+            self.open_folder(m.folder_path(self.folder_path, self.space_rows[row][0]))
+
+    def selected_folder(self):
+        rows = self.space.selectionModel().selectedRows()
+        if not self.folder_path or len(rows) != 1 or rows[0].row() >= len(self.space_rows):
+            return
+        name, amount, count = self.space_rows[rows[0].row()]
+        path = m.folder_path(self.folder_path, name)
+        if path:
+            return path, self.space_stamps.get(name), amount, count
 
     def space_selection(self):
-        row = self.space.currentRow()
-        self.enter.setEnabled(row >= 0 and self.space.item(row, 0).text() != "현재 폴더의 파일")
+        target = self.selected_folder()
+        self.enter.setEnabled(bool(target))
+        self.folder_delete.setEnabled(bool(target and isinstance(target[1], tuple)))
+        hint = "삭제할 폴더를 선택하세요."
+        if target:
+            path, stamp, amount, count = target
+            hint = f"선택한 폴더  ·  파일 {count:,}개  ·  {size(amount)}" if isinstance(stamp, tuple) else stamp
+        self.folder_delete.setToolTip(hint)
+        self.space_total.setText(hint if target else self.space_summary)
 
     def open_selected(self):
-        if self.space.currentRow() >= 0:
-            self.descend(self.space.currentRow(), 0)
+        if target := self.selected_folder():
+            self.open_folder(target[0])
+
+    def folder_choice(self, path, amount, count, failed):
+        box = QMessageBox(self)
+        box.setWindowTitle("휴지통 이동 실패" if failed else "폴더 삭제")
+        box.setIcon(QMessageBox.Warning)
+        box.setTextFormat(Qt.PlainText)
+        title = "휴지통으로 옮기지 못했습니다. 영구 삭제할까요?" if failed else "이 폴더와 안의 모든 항목을 삭제할까요?"
+        box.setText(f"{title}\n\n{path}\n\n파일 {count:,}개  ·  {size(amount)}")
+        box.setInformativeText("영구 삭제하면 휴지통에서 복원할 수 없습니다.")
+        trash = None if failed else box.addButton("휴지통으로 보내기", QMessageBox.AcceptRole)
+        erase = box.addButton("영구 삭제", QMessageBox.DestructiveRole)
+        erase.setStyleSheet("color:#b9314c;border-color:#efb0bc")
+        cancel = box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() == erase:
+            return "erase"
+        if trash and box.clickedButton() == trash:
+            return "trash"
+
+    def delete_selected_folder(self):
+        target = self.selected_folder()
+        if target and isinstance(target[1], tuple):
+            self.confirm_folder(target)
+
+    def confirm_folder(self, target, failed=False):
+        path, _, amount, count = target
+        choice = self.folder_choice(path, amount, count, failed)
+        if choice not in ("trash", "erase"):
+            return
+        if self.worker.isRunning() or self.selected_folder() != target or path.anchor.upper() != self.drives.currentData():
+            return self.error("선택한 폴더가 변경되어 중단했습니다. 다시 선택하세요.")
+        permanent = choice == "erase"
+
+        def done(moved):
+            if not moved:
+                QTimer.singleShot(0, lambda: self.confirm_folder(target, True))
+                return
+            self.show_space(([row for row in self.space_rows if row[0] != path.name],
+                             self.space_skipped, self.space_stamps))
+            note = "영구 삭제했습니다." if permanent else "휴지통으로 보냈습니다. 휴지통을 비우면 공간이 확보됩니다."
+            self.space_total.setText(f"{path.name}  ·  {size(amount)}  ·  {note}")
+            self.display_files(([row for row in self.rows if not row[1].is_relative_to(path)], self.scan_errors))
+            self.load_drives()
+            self.metrics_disk()
+
+        self.job(lambda: m.remove_folder(*target, permanent=permanent), done,
+                 "폴더 영구 삭제 중" if permanent else "휴지통으로 이동 중")
 
     def open_folder(self, path):
         if not path:
@@ -612,35 +683,38 @@ class Dashboard(QWidget):
         self.folder_path = Path(path)
         self.up.setEnabled(self.folder_path.parent != self.folder_path)
         self.folder.setToolTip(str(self.folder_path))
-        self.folder.setText(self.folder.fontMetrics().elidedText(str(self.folder_path), Qt.ElideMiddle, 310))
+        self.folder.setText(self.folder.fontMetrics().elidedText(str(self.folder_path), Qt.ElideMiddle, 235))
         self.analyze_folder()
 
     def analyze_folder(self):
         self.space.setRowCount(0)
         self.space_message(f"{self.folder_path.drive} 폴더별 용량 계산 중…", "분석을 중지해도 파일은 그대로 유지됩니다.")
-        self.job(lambda: m.disk_space(self.folder_path, self.worker.isInterruptionRequested),
+        self.job(lambda: m.folder_report(self.folder_path, self.worker.isInterruptionRequested),
                  self.show_space, f"{self.folder_path.drive} 분석 중…")
         self.refresh.setEnabled(True)
         self.refresh.setText("분석 중지")
         self.refresh.setIcon(dashboard.icon("close"))
 
     def show_space(self, result):
-        rows, skipped = result
+        rows, skipped, self.space_stamps = result
+        self.space_rows = rows
+        self.space_skipped = skipped
         self.space.show()
         self.location.show()
         self.space_total.show()
         self.drive_tip.hide()
-        self.enter.setEnabled(False)
         total = sum(n for _, n, _ in rows)
         fill(self.space, [(name, f"{count:,}", size(n), f"{n/total:.1%}" if total else "0%")
                           for name, n, count in rows])
         folder_icon = dashboard.icon("folder", "#5b69db")
         for i, (_, n, _) in enumerate(rows):
-            if rows[i][0] != "현재 폴더의 파일":
+            if rows[i][0] != m.FILE_SUMMARY:
                 self.space.item(i, 0).setIcon(folder_icon)
+                self.space.item(i, 0).setToolTip(str(self.folder_path / rows[i][0]))
             self.space.item(i, 3).setData(Qt.UserRole, n/total if total else 0)
         count = sum(c for _, _, c in rows)
-        self.space_total.setText(f"파일 {count:,}개  ·  {size(total)}  ·  제외 {skipped:,}건     폴더를 두 번 누르면 하위 폴더를 분석합니다.")
+        self.space_summary = f"파일 {count:,}개  ·  {size(total)}  ·  제외 {skipped:,}건"
+        self.space_selection()
 
     def error(self, text):
         QMessageBox.warning(self, "작업 확인", text)

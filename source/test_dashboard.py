@@ -250,6 +250,70 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(win.space.rowCount(),1)
             win.close()
 
+    def test_folder_deletion_requires_explicit_permanent_choice(self):
+        app = w.QApplication.instance() or w.QApplication([])
+        disk = Mock(free=100, total=200)
+        with patch.object(w, "drives", return_value=[("D:\\", disk)]), patch.object(w.Dashboard, "reload"), \
+                patch.object(w, "recycle_info", return_value=None), \
+                patch.object(w.m, "remove_folder", side_effect=[False, False, True]) as remove:
+            win = w.Dashboard()
+            win.setAttribute(w.Qt.WA_DontShowOnScreen)
+            win.show()
+            win.tabs.setCurrentIndex(4)
+            win.folder_path = Path("D:/")
+            rows = [("demo", 60 << 30, 2), ("Windows", 1000, 3), (w.m.FILE_SUMMARY, 100, 1)]
+            win.show_space((rows, 0, {"demo": (1, 2), "Windows": "보호 폴더"}))
+            for i in (1, 2):
+                win.space.selectRow(i)
+                self.assertFalse(win.folder_delete.isEnabled())
+            win.space.selectRow(0)
+            self.assertTrue(win.folder_delete.isEnabled())
+            def wait():
+                self.assertTrue(win.worker.wait(5000))
+                app.processEvents()
+                app.processEvents()
+            with patch.object(win, "folder_choice", side_effect=[None, "trash", None, "trash", "erase"]) as ask:
+                win.folder_delete.click()
+                remove.assert_not_called()
+                win.folder_delete.click()
+                wait()
+                ask.assert_called_with(Path("D:/demo"), 60 << 30, 2, True)
+                remove.assert_called_once_with(Path("D:/demo"), (1, 2), 60 << 30, 2, permanent=False)
+                self.assertEqual(win.space.rowCount(), 3)
+                win.folder_delete.click()
+                wait()
+                wait()
+                self.assertEqual([call.kwargs["permanent"] for call in remove.call_args_list], [False, False, True])
+                self.assertIn("영구 삭제", win.space_total.text())
+                self.assertEqual(win.space.rowCount(), 2)
+                self.assertFalse(win.folder_delete.isEnabled())
+            win.close()
+            app.processEvents()
+
+    def test_folder_warning_cancel_is_default_even_when_trash_fails(self):
+        app = w.QApplication.instance() or w.QApplication([])
+        with patch.object(w.Dashboard, "reload"):
+            win = w.Dashboard()
+            for failed in (False, True):
+                seen = []
+                def cancel():
+                    box = app.activeModalWidget()
+                    seen.append((box.defaultButton().text(), box.informativeText(), box.text(),
+                                 [button.text() for button in box.buttons()]))
+                    box.defaultButton().click()
+                w.QTimer.singleShot(0, cancel)
+                path = Path("D:/Demo/backup")
+                self.assertIsNone(win.folder_choice(path, 60 << 30, 2, failed))
+                default, warning, summary, buttons = seen[0]
+                self.assertEqual(default, "취소")
+                self.assertIn("복원할 수 없습니다", warning)
+                self.assertIn(str(path), summary)
+                self.assertIn("60.0 GB", summary)
+                self.assertIn("영구 삭제", buttons)
+                self.assertEqual("휴지통으로 보내기" in buttons, not failed)
+            win.close()
+            app.processEvents()
+
     def test_no_close_when_one_window_is_active(self):
         proc = Mock(pid=33)
         proc.exe.return_value = "D:/example.exe"

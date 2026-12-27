@@ -1,11 +1,14 @@
 import os
+import sys
 import stat
+from contextlib import ExitStack, contextmanager
 import subprocess
 import ctypes as ct
 import msvcrt
 import time
 import winreg as reg
 from pathlib import Path
+from PySide6.QtCore import QFile
 
 LOCAL = Path(os.environ["LOCALAPPDATA"])
 TEMP = LOCAL / "Temp"
@@ -123,6 +126,109 @@ def disk_space(root, cancelled=None):
             raise ValueError("폴더 검사 결과를 읽을 수 없습니다.")
         rows.append((name, int(n), int(count)))
     return rows, skipped
+
+
+FILE_SUMMARY = "현재 폴더의 파일"
+PROTECTED = {"windows", "windows.old", "program files", "program files (x86)", "programdata",
+             "$recycle.bin", "system volume information", "recovery", "boot", "efi", "windowsapps"}
+
+
+def folder_path(root, name):
+    if (name == FILE_SUMMARY or not name or name in (".", "..") or Path(name).name != name
+            or os.path.isreserved(name) or "\ufffd" in name):
+        return None
+    return root / name
+
+
+def folder_stamp(path):
+    if (not path.is_absolute() or len(path.drive) != 2 or path == path.parent
+            or any(part == ".." or os.path.isreserved(part) for part in path.parts[1:])):
+        raise ValueError("로컬 드라이브 안의 일반 폴더만 삭제할 수 있습니다.")
+    if (path.parts[1].lower() in PROTECTED
+            or (path.parts[1].lower() == "users" and len(path.parts) <= 3)
+            or any(p.is_relative_to(path) for p in (Path.home(), LOCAL, Path(sys.executable), Path(__file__)))
+            or path == TEMP
+            or any(path == Path(os.environ[k]) for k in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial",
+                                                         "APPDATA", "PUBLIC", "SystemRoot") if os.environ.get(k))):
+        raise ValueError("Windows, 사용자 또는 WinCheck 보호 폴더입니다.")
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino or linked(info)
+            or info.st_file_attributes & stat.FILE_ATTRIBUTE_SYSTEM):
+        raise ValueError("시스템 폴더와 연결된 폴더는 삭제할 수 없습니다.")
+    return fingerprint(info)
+
+
+def folder_report(root, cancelled):
+    rows, skipped = disk_space(root, cancelled)
+    stamps = {}
+    for name, _, _ in rows:
+        if cancelled():
+            raise InterruptedError()
+        if path := folder_path(root, name):
+            try:
+                stamps[name] = folder_stamp(path)
+            except ValueError as exc:
+                stamps[name] = str(exc)
+            except OSError:
+                stamps[name] = "폴더를 확인할 수 없습니다. 새로고침하세요."
+    return rows, skipped, stamps
+
+
+@contextmanager
+def pinned_directory(path):
+    # Deny rename while traversing. Open the directory itself even if it became a junction.
+    kernel = ct.windll.kernel32
+    kernel.CreateFileW.restype = ct.c_void_p
+    handle = kernel.CreateFileW(str(path), 0x80, 3, None, 3, 0x02200000, None)
+    if handle == ct.c_void_p(-1).value:
+        raise ct.WinError()
+    try:
+        info = path.lstat()
+        if linked(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("연결된 경로는 삭제할 수 없습니다.")
+        yield
+    finally:
+        kernel.CloseHandle(ct.c_void_p(handle))
+
+
+def _erase_folder(path, expected=None):
+    with pinned_directory(path):
+        if expected and folder_stamp(path) != expected:
+            raise ValueError("선택한 폴더가 바뀌었습니다. 새로고침하세요.")
+        with os.scandir(path) as items:
+            for item in items:
+                info = item.stat(follow_symlinks=False)
+                if linked(info) or os.path.isreserved(item.name):
+                    raise ValueError("연결된 항목이나 Windows 예약 이름이 있어 삭제를 중단했습니다.")
+                if stat.S_ISDIR(info.st_mode):
+                    _erase_folder(Path(item.path))
+                else:
+                    os.unlink(item.path)
+    path.rmdir()
+
+
+def remove_folder(path, stamp, size, count, *, permanent):
+    changed = "분석 후 폴더가 변경되었습니다. 새로고침한 뒤 다시 확인하세요."
+    if not stamp or folder_stamp(path) != stamp:
+        raise ValueError(changed)
+    with ExitStack() as locks:
+        for parent in reversed(path.parents[:-1]):
+            locks.enter_context(pinned_directory(parent))
+        if path.resolve(strict=True) != path or ct.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3):
+            raise ValueError("원본 로컬 폴더에서만 삭제할 수 있습니다.")
+        rows, skipped = disk_space(path, lambda: False)
+        if skipped:
+            raise ValueError("연결된 항목이나 읽을 수 없는 항목이 있습니다. 폴더 안을 먼저 확인하세요.")
+        if (sum(n for _, n, _ in rows) != size or sum(c for _, _, c in rows) != count
+                or folder_stamp(path) != stamp):
+            raise ValueError(changed)
+        if not permanent:
+            return QFile.supportsMoveToTrash() and QFile(str(path)).moveToTrash()
+        try:
+            _erase_folder(path, stamp)
+        except (OSError, ValueError) as exc:
+            raise OSError(f"삭제를 중단했습니다. 일부 항목은 이미 삭제되었을 수 있습니다.\n{exc}") from exc
+        return True
 
 
 def scan(native=True):
