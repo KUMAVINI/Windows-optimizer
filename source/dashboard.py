@@ -166,6 +166,8 @@ def sidebar(window, frame):
         b.setCursor(Qt.PointingHandCursor)
         b.setAutoExclusive(True)
         b.setIconSize(QSize(19, 19))
+        if index == 3:
+            b.clicked.connect(lambda: window.memory_modes[0].setChecked(True) if window.tabs.currentIndex() != 3 else None)
         b.clicked.connect(lambda _, i=index: window.tabs.setCurrentIndex(i))
         nav.addWidget(b)
         buttons[index] = b
@@ -203,6 +205,11 @@ def link(label, action):
 
 
 def home(window):
+    def select_apps(tab):
+        if tab == 3:
+            window.memory_modes[1].setChecked(True)
+        window.tabs.setCurrentIndex(tab)
+
     page = QWidget()
     window.tabs.addWidget(page)
     layout = QVBoxLayout(page)
@@ -283,7 +290,7 @@ def home(window):
                 setattr(window, attr, check)
                 line.addWidget(check)
                 check.hide()
-                setup = link(" " + label, lambda _, i=tab: window.tabs.setCurrentIndex(i))
+                setup = link(" " + label, lambda _, i=tab: select_apps(i))
                 setup.setObjectName("setup")
                 setup.setFixedWidth(120)
                 setup.setIcon(icon({"trim":"ram", "close_choice":"close", "startup_choice":"start"}[attr], "#5165d8"))
@@ -293,7 +300,7 @@ def home(window):
                 summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 summary.setTextFormat(Qt.PlainText)
                 line.addWidget(summary, 1)
-                choose = link("앱 선택  ›", lambda _, i=tab: window.tabs.setCurrentIndex(i))
+                choose = link("앱 선택  ›", lambda _, i=tab: select_apps(i))
                 choose.setAccessibleName(label + " 대상 앱 선택")
                 line.addWidget(choose)
                 options.addLayout(line, 1)
@@ -320,6 +327,13 @@ QLabel#logo {font:bold 19px 'Segoe UI';letter-spacing:-0.5px;color:#18223b}
 QFrame#side {background:#fff;border-right:1px solid #e3e7f0}
 QFrame#stats {background:#f3f6fb;border-radius:11px}
 QFrame#panel {background:white;border:1px solid #e1e6f0;border-radius:14px}
+QFrame#modes {background:#e7ebf6;border-radius:10px}
+QFrame#modes QPushButton {background:transparent;border:1px solid transparent;color:#4f5d79;padding:6px 11px}
+QFrame#modes QPushButton:hover {background:#f2f5ff}
+QFrame#modes QPushButton:checked {background:white;color:#374cc9;border-color:#dce1f7}
+QFrame#modes QPushButton:focus {border-color:#7486f2}
+QLabel#guide {background:#eaf0ff;color:#34456e;border-radius:10px;padding:10px 12px}
+QTableWidget QPushButton,QTableWidget QPushButton#primary {font-size:12px;padding:6px 7px;border-radius:7px}
 QLabel#caption {color:#eef1ff;font-size:13px;font-weight:bold}
 QLabel#amount {color:white;font:bold 25px 'Segoe UI','Malgun Gothic'}
 QLabel#note {color:#f2f5ff;font-size:12px}

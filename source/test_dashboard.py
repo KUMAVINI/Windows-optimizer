@@ -101,6 +101,75 @@ class DashboardTests(unittest.TestCase):
             self.assertFalse(w.trim_minimized(w.psutil.Process(), {1}))
             trim.assert_not_called()
 
+    def test_one_time_ram_button_only_trims_the_selected_minimized_app(self):
+        app = w.QApplication.instance() or w.QApplication([])
+        procs = {pid: Mock(pid=pid, exe=Mock(return_value=f"C:/Demo/{name}.exe"),
+                           username=Mock(return_value=w.psutil.Process().username()))
+                 for pid, name in [(101, "Demo"), (102, "Demo"), (103, "Other")]}
+        def metrics(ram):
+            return (0, w.psutil.virtual_memory(), {}, {},
+                    [("Demo.exe", 101, 0, ram), ("Demo.exe", 102, 0, 10), ("Other.exe", 103, 0, 60)], procs)
+        with patch.object(w.Dashboard, "reload"), patch.object(w, "QSettings") as prefs, \
+                patch.object(w, "window_map", return_value={101: {1, 2}, 103: {3}}), \
+                patch.object(w.ct.windll.user32, "IsIconic", side_effect=lambda h: h.value != 2) as iconic, \
+                patch.object(w, "trim_minimized", return_value=True) as trim, \
+                patch.object(w, "usage", return_value=metrics(20)), patch.object(w.m, "clean") as clean, \
+                patch.object(w.m, "move_entry") as startup, patch.object(w.ct.windll.user32, "PostMessageW") as close:
+            prefs.return_value.value.return_value = []
+            win = w.Dashboard()
+            win.setAttribute(w.Qt.WA_DontShowOnScreen)
+            win.show()
+            win.metrics(metrics(90))
+            win.tabs.setCurrentIndex(3)
+            app.processEvents()
+            self.assertEqual(win.apps.item(0, 0).text(), "Demo")
+            def ram_button():
+                return win.apps.cellWidget(0, 7).findChild(w.QPushButton, "primary")
+            self.assertFalse(ram_button().isEnabled())
+            self.assertEqual(win.apps.item(0, 6).text(), "창 열림")
+            iconic.side_effect = None
+            iconic.return_value = True
+            win.check_windows()
+            self.assertEqual(win.apps.item(0, 6).text(), "최소화됨")
+            QTest.mouseClick(ram_button(), w.Qt.LeftButton)
+            self.assertTrue(win.worker.wait(5000))
+            app.processEvents()
+            trim.assert_called_once_with(procs[101], {1, 2})
+            self.assertIn("100.0 MB → 30.0 MB", win.delta.text())
+            self.assertEqual(win.apps.item(0, 0).text(), "Other")
+            clean.assert_not_called()
+            close.assert_not_called()
+            startup.assert_not_called()
+            prefs.return_value.setValue.assert_not_called()
+            win.memory_modes[2].click()
+            self.assertTrue(win.apps.isColumnHidden(7))
+            self.assertIsNone(win.apps.cellWidget(0, 7))
+            win.close()
+            app.processEvents()
+
+    def test_close_button_requires_confirmation_and_same_windows(self):
+        app = w.QApplication.instance() or w.QApplication([])
+        proc = Mock(pid=101, exe=Mock(return_value="C:/Demo/Demo.exe"),
+                    username=Mock(return_value=w.psutil.Process().username()))
+        with patch.object(w.Dashboard, "reload"), patch.object(w, "window_map", return_value={101:{1}}), \
+                patch.object(w.ct.windll.user32, "PostMessageW") as close, \
+                patch.object(w.QMessageBox, "question", return_value=w.QMessageBox.No) as confirm, \
+                patch.object(w.Dashboard, "error") as error:
+            win = w.Dashboard()
+            win.metrics((0, w.psutil.virtual_memory(), {}, {}, [("Demo.exe",101,0,20)], {101:proc}))
+            win.tabs.setCurrentIndex(3)
+            button = win.apps.cellWidget(0, 7).layout().itemAt(1).widget()
+            button.click()
+            confirm.assert_called_once()
+            close.assert_not_called()
+            confirm.return_value = w.QMessageBox.Yes
+            with patch.object(w, "app_windows", side_effect=[{1}, {2}]):
+                button.click()
+            error.assert_called_once()
+            close.assert_not_called()
+            win.close()
+            app.processEvents()
+
     def test_memory_app_registration(self):
         app = w.QApplication.instance() or w.QApplication([])
         proc = Mock(pid=101)
@@ -116,10 +185,16 @@ class DashboardTests(unittest.TestCase):
             win.metrics(metrics)
             self.assertFalse(win.pending)
             self.assertFalse(win.minimized)
-            win.apps.selectRow(0)
-            win.plan_close(True)
+            win.action_links["trim"].click()
+            self.assertEqual(win.tabs.currentIndex(), 3)
+            self.assertTrue(win.memory_modes[1].isChecked())
+            combo = win.apps.cellWidget(0, 7)
+            self.assertEqual(combo.currentText(), "등록 안 함")
+            combo.activated.emit(1)
+            self.assertEqual(combo.currentText(), "RAM 줄이기")
             self.assertIn(101, win.minimized)
-            win.plan_close()
+            combo.activated.emit(2)
+            self.assertEqual(combo.currentText(), "창 닫기")
             win.close()
             win = w.Dashboard()
             win.metrics(metrics)
@@ -128,7 +203,9 @@ class DashboardTests(unittest.TestCase):
             minimized.return_value = False
             win.refresh_targets()
             self.assertFalse(win.pending)
-            win.clear_plan()
+            win.action_links["close_choice"].click()
+            win.apps.cellWidget(0, 7).activated.emit(0)
+            self.assertFalse(win.remembered)
             win.metrics(metrics)
             self.assertFalse(win.pending)
             win.close()
