@@ -5,7 +5,7 @@ a = Analysis(
     ['WinCheck.py'],
     pathex=[],
     binaries=[('wincheck_scan.exe', '.')],
-    datas=[],
+    datas=[('art', 'art')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

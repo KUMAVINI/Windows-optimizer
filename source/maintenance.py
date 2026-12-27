@@ -338,55 +338,92 @@ def clean(rows):
 
 
 SCANNER = Path(__file__).with_name("wincheck_scan.exe")
+LARGE = 1 << 20     # smaller files and folders are only counted
+PROTECTED = {"windows", "windows.old", "program files", "program files (x86)", "programdata",
+             "$recycle.bin", "system volume information", "recovery", "boot", "efi", "windowsapps",
+             "pagefile.sys", "swapfile.sys", "hiberfil.sys"}
 
 
-def native_scan(root, mode, cancelled=None):
-    with subprocess.Popen([SCANNER, mode, root], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+class Item:
+    """A folder or a large file, as the analysis found it. A file has no list of children."""
+    __slots__ = "name", "size", "files", "changed", "parent", "children"
+
+    def __init__(self, name, size, files=1, changed=0, children=None):
+        self.name, self.size, self.files, self.changed = name, size, files, changed
+        self.parent, self.children = None, children
+
+    @property
+    def path(self):
+        return self.parent.path / self.name if self.parent else Path(self.name)
+
+    def above(self):
+        """The folders that it is in, the nearest one first."""
+        item = self
+        while item := item.parent:
+            yield item
+
+    def count(self, size, files):
+        for item in (self, *self.above()):
+            item.size += size
+            item.files += files
+
+    def add(self, item):
+        item.parent = self
+        self.children.append(item)
+
+    def drop(self):
+        """Take it out after it was deleted."""
+        self.parent.count(-self.size, -self.files)
+        self.parent.children.remove(self)
+
+    def update(self, now):
+        """Take over what a later analysis found."""
+        self.count(now.size - self.size, now.files - self.files)
+        self.changed = now.changed
+        if now.children is not None:
+            self.children = []
+            for item in now.children:
+                self.add(item)
+
+    def large_files(self):
+        pending = [self]
+        while pending:
+            for item in pending.pop().children:
+                if item.children is None:
+                    yield item
+                else:
+                    pending.append(item)
+
+
+def analyze(root, cancelled=lambda: False, progress=lambda files, size: None, limit=LARGE):
+    """What is below a folder, down to the last large file, and how many entries could not be read."""
+    levels, skipped = [], None
+    with subprocess.Popen([SCANNER, "tree", root, str(limit)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) as child:
         try:
-            while True:
-                try:
-                    data, _ = child.communicate(timeout=0.25 if cancelled else 12)
-                    break
-                except subprocess.TimeoutExpired:
-                    if not cancelled:
-                        raise
+            for line in child.stdout:
+                kind, *fields = line.decode("utf8").rstrip("\n").split("\t", 5)
+                if kind == "P":
                     if cancelled():
                         raise InterruptedError("분석을 중지했습니다.")
+                    progress(int(fields[0]), int(fields[1]))
+                elif kind == "S":
+                    skipped = int(fields[0])
+                else:
+                    depth, size, files, changed = map(int, fields[:4])
+                    item = Item(fields[4], size, files, changed, [] if kind == "D" else None)
+                    if depth:
+                        del levels[depth:]
+                        levels[-1].add(item)
+                    if kind == "D":
+                        levels.append(item)
         finally:
             if child.poll() is None:
                 child.kill()
-                child.communicate()
-        if child.returncode:
-            raise OSError("드라이브 또는 폴더를 읽을 수 없습니다.")
-    lines = data.decode("utf8").rstrip("\n").split("\n")
-    status, skipped = lines.pop().split("\t")
-    if status != "S":
-        raise ValueError("검사 결과가 불완전합니다.")
-    return lines, int(skipped)
-
-
-def disk_space(root, cancelled=None):
-    lines, skipped = native_scan(root, "space", cancelled)
-    rows = []
-    for line in lines:
-        kind, n, count, name = line.split("\t", 3)
-        if kind != "D":
-            raise ValueError("폴더 검사 결과를 읽을 수 없습니다.")
-        rows.append((name, int(n), int(count)))
-    return rows, skipped
-
-
-FILE_SUMMARY = "현재 폴더의 파일"
-PROTECTED = {"windows", "windows.old", "program files", "program files (x86)", "programdata",
-             "$recycle.bin", "system volume information", "recovery", "boot", "efi", "windowsapps"}
-
-
-def folder_path(root, name):
-    if (name == FILE_SUMMARY or not name or name in (".", "..") or Path(name).name != name
-            or os.path.isreserved(name) or "\ufffd" in name):
-        return None
-    return root / name
+    if skipped is None:
+        raise OSError("드라이브 또는 폴더를 읽을 수 없습니다.")
+    levels[0].name = str(root)
+    return levels[0], skipped
 
 
 def personal_folders():
@@ -394,39 +431,29 @@ def personal_folders():
     return [Path(os.path.expandvars(folder)) for folder, _ in entries(FOLDERS).values()]
 
 
-def folder_stamp(path):
-    if (not path.is_absolute() or len(path.drive) != 2 or path == path.parent
+def guard(path, personal=None):
+    """Refuse what must not be deleted because of where it is. Does not read the disk."""
+    if (not path.is_absolute() or len(path.drive) != 2 or path == path.parent or "\ufffd" in str(path)
             or any(part == ".." or os.path.isreserved(part) for part in path.parts[1:])):
-        raise ValueError("로컬 드라이브 안의 일반 폴더만 삭제할 수 있습니다.")
+        raise ValueError("로컬 드라이브 안의 일반 파일과 폴더만 삭제할 수 있습니다.")
     if (path.parts[1].lower() in PROTECTED
             or (path.parts[1].lower() == "users" and len(path.parts) <= 3)
             or any(p.is_relative_to(path) for p in (Path.home(), LOCAL, Path(sys.executable), Path(__file__),
-                                                    *personal_folders()))
+                                                    *(personal or personal_folders())))
             or path == TEMP
             or any(path == Path(os.environ[k]) for k in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial",
                                                          "APPDATA", "PUBLIC", "SystemRoot") if os.environ.get(k))):
-        raise ValueError("Windows, 사용자 또는 WinCheck 보호 폴더입니다.")
-    info = path.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino or linked(info)
+        raise ValueError("Windows나 앱, 개인 폴더에 필요해서 여기서는 지울 수 없습니다.")
+
+
+def identify(path):
+    """What stays the same about a file or folder while its contents change. Refuses what must not be deleted."""
+    guard(path)
+    info = os.lstat(raw(path))
+    if (not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) or not info.st_ino or linked(info)
             or info.st_file_attributes & stat.FILE_ATTRIBUTE_SYSTEM):
-        raise ValueError("시스템 폴더와 연결된 폴더는 삭제할 수 없습니다.")
-    return fingerprint(info)
-
-
-def folder_report(root, cancelled):
-    rows, skipped = disk_space(root, cancelled)
-    stamps = {}
-    for name, _, _ in rows:
-        if cancelled():
-            raise InterruptedError()
-        if path := folder_path(root, name):
-            try:
-                stamps[name] = folder_stamp(path)
-            except ValueError as exc:
-                stamps[name] = str(exc)
-            except OSError:
-                stamps[name] = "폴더를 확인할 수 없습니다. 새로고침하세요."
-    return rows, skipped, stamps
+        raise ValueError("Windows가 쓰는 항목이나 다른 곳에 연결된 항목은 지울 수 없습니다.")
+    return info.st_ino, info.st_dev, info.st_birthtime_ns
 
 
 @contextmanager
@@ -453,8 +480,8 @@ def _remove(call, path, info):
 
 def _erase_folder(path, expected=None):
     with pinned_directory(path):
-        if expected and folder_stamp(path) != expected:
-            raise ValueError("선택한 폴더가 바뀌었습니다. 새로고침하세요.")
+        if expected and identify(path) != expected:
+            raise ValueError("선택한 폴더가 바뀌었습니다. 다시 분석하세요.")
         with os.scandir(raw(path)) as items:
             for item in items:
                 info = item.stat(follow_symlinks=False)
@@ -467,28 +494,41 @@ def _erase_folder(path, expected=None):
     _remove(os.rmdir, raw(path), os.lstat(raw(path)))
 
 
-def remove_folder(path, stamp, size, count, *, permanent):
-    changed = "분석 후 폴더가 변경되었습니다. 새로고침한 뒤 다시 확인하세요."
-    if not stamp or folder_stamp(path) != stamp:
-        raise ValueError(changed)
+class Changed(ValueError):
+    """Something was written to a folder after the analysis. Holds what is in it now."""
+    def __init__(self, now):
+        super().__init__("분석한 뒤에 내용이 바뀌어 지우지 않았습니다. 새 용량을 확인하고 다시 누르세요.")
+        self.now = now
+
+
+def remove(path, known, size, files, *, permanent):
+    """Delete a file or folder of which this was shown. False if Windows cannot move it to the recycle bin."""
+    gone = "분석한 뒤에 다른 항목으로 바뀌었습니다. 다시 분석하세요."
+    if not known or identify(path) != known:
+        raise ValueError(gone)
     with ExitStack() as locks:
         for parent in reversed(path.parents[:-1]):
             locks.enter_context(pinned_directory(parent))
         if path.resolve(strict=True) != path or ct.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3):
             raise ValueError("원본 로컬 폴더에서만 삭제할 수 있습니다.")
-        rows, skipped = disk_space(path, lambda: False)
-        if skipped:
-            raise ValueError("연결된 항목이나 읽을 수 없는 항목이 있습니다. 폴더 안을 먼저 확인하세요.")
-        if (sum(n for _, n, _ in rows) != size or sum(c for _, _, c in rows) != count
-                or folder_stamp(path) != stamp):
-            raise ValueError(changed)
+        info = os.lstat(raw(path))
+        if folder := stat.S_ISDIR(info.st_mode):
+            now, skipped = analyze(path)
+            if skipped:
+                raise ValueError("연결된 항목이나 읽을 수 없는 항목이 있습니다. 폴더 안을 먼저 확인하세요.")
+        else:
+            now = Item(path.name, info.st_size, 1, info.st_mtime_ns // 100 + 116444736000000000)
+        if permanent and (now.size, now.files) != (size, files):
+            raise Changed(now)
+        if identify(path) != known:
+            raise ValueError(gone)
         if not permanent:
             return QFile.supportsMoveToTrash() and QFile(str(path)).moveToTrash()
-        if in_use(path):
-            raise ValueError("다른 앱이 쓰고 있거나 권한이 없는 파일이 있어 아무것도 지우지 않았습니다.\n"
-                             "그 앱을 닫고 다시 시도하세요.")
-        try:
-            _erase_folder(path, stamp)
-        except (OSError, ValueError) as exc:
-            raise OSError(f"삭제를 중단했습니다. 일부 항목은 이미 삭제되었을 수 있습니다.\n{exc}") from exc
+        if in_use(path) if folder else not delete_checked(path, fingerprint(info)):
+            raise ValueError("다른 앱이 쓰고 있거나 권한이 없어 아무것도 지우지 않았습니다. 그 앱을 닫고 다시 시도하세요.")
+        if folder:
+            try:
+                _erase_folder(path, known)
+            except (OSError, ValueError) as exc:
+                raise OSError(f"삭제를 중단했습니다. 일부 항목은 이미 삭제되었을 수 있습니다. {exc}") from exc
         return True

@@ -1,4 +1,3 @@
-import subprocess
 import tempfile
 import time
 import unittest
@@ -6,29 +5,67 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch, Mock
 import WinCheck as w
+import drive
 from PySide6.QtTest import QTest
 
 TEMP = w.m.Place("temp", "임시 폴더", Path("C:/"))
 NO_APPS = 1, w.psutil.virtual_memory(), {}, {}, [], {}
+ME = w.psutil.Process().username()
+make = w.tuning.Setting
 
 
 def start_app(name="demo", hive=w.m.USER, on=True):
     return w.m.StartApp(name, "run", hive, w.m.RUN, "Run", name, ("example", 1), on)
 
 
-class DashboardTests(unittest.TestCase):
+def process(pid, name):
+    return Mock(pid=pid, exe=Mock(return_value=f"C:/Demo/{name}.exe"), username=Mock(return_value=ME))
+
+
+class WindowTest(unittest.TestCase):
     def setUp(self):
-        # Nothing here may reach the files, startup apps or settings of this PC.
+        self.app = w.QApplication.instance() or w.QApplication([])
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        # Nothing here may reach the files, start apps, drives or settings of this PC.
         for change in (patch.multiple(w.m, places=Mock(return_value=[]), start_apps=Mock(return_value=[]),
                                       set_start_app=Mock()),
                        patch.multiple(w.tuning, settings=Mock(return_value=[]), checks=Mock(return_value=[]),
-                                      change=Mock())):
+                                      change=Mock()),
+                       patch.multiple(drive, drives=Mock(return_value={}), recycle_info=Mock(return_value=None)),
+                       patch.object(w, "QSettings", return_value=w.QSettings(folder.name+"/prefs.ini", w.QSettings.IniFormat))):
             change.start()
             self.addCleanup(change.stop)
 
-    def test_one_click(self):
-        app = w.QApplication.instance() or w.QApplication([])
+    def window(self, scan=False):
+        with patch.object(w.Dashboard, "job", w.Dashboard.job if scan else Mock()):
+            win = w.Dashboard()
+        win.setAttribute(w.Qt.WA_DontShowOnScreen)
+        win.show()
+        self.addCleanup(self.app.processEvents)
+        self.addCleanup(win.close)
+        return win
+
+    def wait(self, win):
+        self.assertTrue(win.worker.wait(5000))
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertTrue(win.refresh.isEnabled())
+
+    def until(self, condition):
+        limit = time.monotonic() + 5
+        while not condition() and time.monotonic() < limit:
+            self.app.processEvents()
+        self.assertTrue(condition())
+
+
+class DashboardTests(WindowTest):
+    def test_one_click_does_everything_and_can_be_undone(self):
+        chrome, shared = start_app("GoogleChromeAutoLaunch_1"), start_app("Steam", w.m.MACHINE)
+        w.m.start_apps.return_value = [chrome, start_app("KakaoTalk"), shared]
+        w.tuning.settings.return_value = [make("animation", "움직임 끄기", "설명", False), make("offers", "추천 끄기", "설명", False, True)]
         with tempfile.TemporaryDirectory() as folder, patch.object(w, "usage", return_value=NO_APPS), \
+                patch.object(w.m, "ADMIN", False), \
                 patch.object(w.m.time, "time", return_value=time.time()+2*w.m.WEEK):
             temp, reports = Path(folder)/"temp", Path(folder)/"reports"
             w.m.places.return_value = [w.m.Place("temp", "임시 폴더", temp), w.m.Place("report", "덤프", reports)]
@@ -37,18 +74,14 @@ class DashboardTests(unittest.TestCase):
             remove.mkdir(parents=True)
             for path in (keep, remove/"data"):
                 path.write_bytes(b"1234")
-            win = w.Dashboard()
+            win = self.window(scan=True)
             self.assertTrue(win.spinner.timer.isActive())
-            def wait():
-                self.assertTrue(win.worker.wait(5000))
-                app.processEvents()
-                self.assertTrue(win.refresh.isEnabled())
-            wait()
+            self.wait(win)
             self.assertFalse(win.spinner.timer.isActive())
-            self.assertEqual(len(win.visible_checked()), 1)
+            self.assertEqual(win.amount.text(), "4.0 B")
+            self.assertIn("최적화 2가지", win.caption.text())
             self.assertFalse(win.groups["report"][0].isChecked())
             win.groups["report"][0].click()
-            self.assertTrue(remove.exists())
             self.assertEqual(win.files.item(0, 3).text(), "임시 폴더  ·  파일 1개")
             win.view_group("temp")
             self.assertEqual([r[1] for r in win.visible_checked()], [remove])
@@ -59,58 +92,123 @@ class DashboardTests(unittest.TestCase):
             win.tabs.setCurrentIndex(0)
             win.groups["report"][0].click()
             win.refresh.click()
-            wait()
+            self.wait(win)
             self.assertEqual(win.amount.text(), "4.0 B")
+            self.assertTrue(remove.exists())
+            for call in (w.tuning.change, w.m.set_start_app):
+                call.assert_not_called()
+
             win.run_button.click()
             self.assertFalse(win.run_button.isEnabled())
-            wait()
+            self.wait(win)
             self.assertFalse(remove.exists())
             self.assertTrue(keep.exists())
-            self.assertFalse(win.run_button.isEnabled())
+            w.tuning.change.assert_called_once_with("offers", True)
+            w.m.set_start_app.assert_called_once_with(chrome, False)
             self.assertIn("4.0 B", win.amount.text())
-            win.close()
+            self.assertFalse(win.undo_button.isHidden())
+            w.tuning.settings.return_value = [make("offers", "추천 끄기", "설명", True, True)]
+            w.m.start_apps.return_value = [chrome._replace(on=False)]
+            for index in (5, 2, 0):         # still there after a look at what was changed
+                win.tabs.setCurrentIndex(index)
+            self.assertFalse(win.undo_button.isHidden())
+            win.undo_button.click()
+            w.tuning.change.assert_called_with("offers", False)
+            w.m.set_start_app.assert_called_with(chrome, True)
+            self.assertTrue(win.undo_button.isHidden())
+            w.tuning.settings.return_value = [make("offers", "추천 끄기", "설명", False, True)]
+            w.m.start_apps.return_value = [chrome]
+            again = self.window(scan=True)      # what was undone stays out of it, also after a restart
+            self.wait(again)
+            self.assertEqual(again.amount.text(), "할 일 없음")
+            self.assertFalse(again.run_button.isEnabled())
 
-    def test_memory_requests(self):
+    def test_plan_reports_what_was_done_and_what_was_skipped(self):
+        app, setting, stages = start_app(), make("offers", "추천 끄기", "설명", False), []
         with patch.object(w, "usage"), patch.object(w.m, "scan", return_value=([], 0)), \
+                patch.object(w.psutil, "virtual_memory", side_effect=[Mock(available=100), Mock(available=164)]*2), \
+                patch.object(w, "close_targets", return_value={12}), \
                 patch.object(w, "trim_minimized", side_effect=[True, False]) as trim:
-            stages = []
-            report = w.run_plan([], [], [], [(1,{1}), (2,{2})], stages.append)
+            plan = {"setting": [setting], "start": [app], "trim": [(1, {1}), (2, {2})], "close": [(None, {15})]}
+            report = w.run_plan([], plan, stages.append)
             self.assertEqual(trim.call_count, 2)
-            self.assertEqual(report[-1], 1)
-            self.assertEqual(report[4], 1)
+            self.assertEqual((report.settings, report.starts), ([setting], [app]))
+            self.assertEqual((report.trimmed, report.ram, report.closing, report.skipped), (1, 64, 0, 2))
             self.assertIn("메모리", stages[-1])
+            w.tuning.change.side_effect, w.m.set_start_app.side_effect = OSError, ValueError
+            report = w.run_plan([], {"setting": [setting], "start": [app]})
+            self.assertEqual((report.settings, report.starts, report.skipped), ([], [], 2))
 
     def test_search_and_quick_choices(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        with patch.object(w.Dashboard, "reload"):
-            win = w.Dashboard()
-            win.setAttribute(w.Qt.WA_DontShowOnScreen)
-            win.show()
-            win.display_files(([(TEMP, Path(f"C:/{name}.tmp"), (10, 0, 0, 0, 0)) for name in ("a", "b")], 0))
-            win.view_group("temp")
-            win.search.setText("b.tmp")
-            app.processEvents()
-            self.assertEqual(len(win.visible_checked()), 1)
-            cell = win.files.visualItemRect(win.files.item(1, 0))
-            QTest.mouseClick(win.files.viewport(), w.Qt.LeftButton, pos=cell.center())
-            self.assertEqual(win.visible_checked(), [])
-            self.assertEqual(len(win.checked(win.files, win.rows)), 1)
-            win.view_group("")
-            self.assertEqual(len(win.visible_files), 2)
-            win.tabs.setCurrentIndex(0)
-            win.groups["temp"][0].click()
-            self.assertEqual(len(win.visible_checked()), 2)
-            win.groups["temp"][0].click()
-            self.assertFalse(win.run_button.isEnabled())
-            win.entries = [start_app()]
-            w.fill(win.startup, [("demo", "on", "")], True)
-            win.startup.item(0,0).setCheckState(w.Qt.Checked)
+        win = self.window()
+        win.display_files(([(TEMP, Path(f"C:/{name}.tmp"), (10, 0, 0, 0, 0)) for name in ("a", "b")], 0))
+        win.view_group("temp")
+        win.search.setText("b.tmp")
+        self.app.processEvents()
+        self.assertEqual(len(win.visible_checked()), 1)
+        cell = win.files.visualItemRect(win.files.item(1, 0))
+        QTest.mouseClick(win.files.viewport(), w.Qt.LeftButton, pos=cell.center())
+        self.assertEqual(win.visible_checked(), [])
+        self.assertEqual(len(win.checked(win.files, win.rows)), 1)
+        win.view_group("")
+        self.assertEqual(len(win.visible_files), 2)
+        win.tabs.setCurrentIndex(0)
+        win.groups["temp"][0].click()
+        self.assertEqual(len(win.visible_checked()), 2)
+        win.groups["temp"][0].click()
+        self.assertFalse(win.run_button.isEnabled())
+        self.assertIn("temp", self.window().disabled_groups)        # remembered
+
+    def test_single_items_are_picked_and_remembered(self):
+        w.m.start_apps.return_value = [start_app("Steam"), start_app("KakaoTalk")]
+        def titles(win):
+            return [option.title for option in win.plan["start"]]
+        def restart():
+            win = self.window()
+            win.load_startup()
+            win.summary()
+            return win
+        with patch.object(w.dashboard.QMenu, "popup"):
+            win = restart()
+            self.assertEqual(titles(win), ["Steam"])
             self.assertTrue(win.run_button.isEnabled())
-            win.startup_choice.click()
+            rows = win.pick("start").findChildren(w.dashboard.Choice)
+            self.assertEqual([(row.check.text(), row.check.isChecked()) for row in rows], [("Steam", True), ("KakaoTalk", False)])
+            for row in rows:        # the explanation can be pressed as well
+                QTest.mouseClick(row.findChild(w.QLabel, "hint"), w.Qt.LeftButton)
+            self.assertEqual(titles(win), ["KakaoTalk"])
+            win.tasks["start"][0].click()
+            self.assertEqual(titles(win), [])
             self.assertFalse(win.run_button.isEnabled())
-            self.assertTrue(win.pause.isEnabled())
-            win.close()
-            app.processEvents()
+            win = restart()
+            self.assertEqual(titles(win), [])
+            win.tasks["start"][0].click()
+            self.assertEqual(titles(win), ["KakaoTalk"])
+
+    def test_app_is_closed_only_if_chosen_and_minimized(self):
+        proc = process(101, "App")
+        def metrics(ram):
+            return 1, w.psutil.virtual_memory(), {}, {}, [("App.exe", 101, 0, ram)], {101: proc}
+        def plan(win):
+            return [[option.title for option in win.plan[group]] for group in ("trim", "close")]
+        with patch.object(w, "window_map", return_value={101: {999}}), \
+                patch.object(w.ct.windll.user32, "IsIconic", return_value=True) as minimized:
+            win = self.window()
+            for ram, expected in ((20, [[], []]), (60, [["App"], []])):     # too little is not worth it
+                win.metrics(metrics(ram))
+                win.summary()
+                self.assertEqual(plan(win), expected)
+            win.choose("close:C:/Demo/App.exe", True)
+            self.assertEqual(plan(win), [[], ["App"]])
+            self.assertEqual(win.plan["close"][0].targets, [(proc, {999})])
+            win = self.window()
+            win.metrics(metrics(60))
+            win.summary()
+            self.assertEqual(plan(win), [[], ["App"]])
+            minimized.return_value = False
+            win.check_windows()
+            self.assertEqual(plan(win), [[], []])
+            self.assertIn("App", win.tasks["close"][1].text())
 
     def test_restored_window_is_not_trimmed(self):
         with patch.object(w, "close_targets", return_value={1}), \
@@ -119,62 +217,53 @@ class DashboardTests(unittest.TestCase):
             self.assertFalse(w.trim_minimized(w.psutil.Process(), {1}))
             trim.assert_not_called()
 
-    def test_one_time_ram_button_only_trims_the_selected_minimized_app(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        procs = {pid: Mock(pid=pid, exe=Mock(return_value=f"C:/Demo/{name}.exe"),
-                           username=Mock(return_value=w.psutil.Process().username()))
-                 for pid, name in [(101, "Demo"), (102, "Demo"), (103, "Other")]}
+    def test_ram_buttons_only_trim_minimized_apps(self):
+        procs = {pid: process(pid, name) for pid, name in [(101, "Demo"), (102, "Demo"), (103, "Other")]}
         def metrics(ram):
             return (0, w.psutil.virtual_memory(), {}, {},
                     [("Demo.exe", 101, 0, ram), ("Demo.exe", 102, 0, 10), ("Other.exe", 103, 0, 60)], procs)
-        with patch.object(w.Dashboard, "reload"), patch.object(w, "QSettings") as prefs, \
+        with patch.object(w, "QSettings") as prefs, \
                 patch.object(w, "window_map", return_value={101: {1, 2}, 103: {3}}), \
                 patch.object(w.ct.windll.user32, "IsIconic", side_effect=lambda h: h.value != 2) as iconic, \
                 patch.object(w, "trim_minimized", return_value=True) as trim, \
                 patch.object(w, "usage", return_value=metrics(20)), patch.object(w.m, "clean") as clean, \
-                patch.object(w.m, "set_start_app") as startup, patch.object(w.ct.windll.user32, "PostMessageW") as close:
+                patch.object(w.ct.windll.user32, "PostMessageW") as close:
             prefs.return_value.value.return_value = []
-            win = w.Dashboard()
-            win.setAttribute(w.Qt.WA_DontShowOnScreen)
-            win.show()
+            win = self.window()
             win.metrics(metrics(90))
             win.tabs.setCurrentIndex(3)
-            app.processEvents()
+            self.app.processEvents()
             self.assertEqual(win.apps.item(0, 0).text(), "Demo")
             def ram_button():
                 return win.apps.cellWidget(0, 7).findChild(w.QPushButton, "primary")
             self.assertFalse(ram_button().isEnabled())
             self.assertEqual(win.apps.item(0, 6).text(), "창 열림")
+            self.assertIn("1개", win.trim_button.text())
             iconic.side_effect = None
             iconic.return_value = True
             win.check_windows()
             self.assertEqual(win.apps.item(0, 6).text(), "최소화됨")
             QTest.mouseClick(ram_button(), w.Qt.LeftButton)
-            self.assertTrue(win.worker.wait(5000))
-            app.processEvents()
+            self.wait(win)
             trim.assert_called_once_with(procs[101], {1, 2})
             self.assertIn("100.0 MB → 30.0 MB", win.delta.text())
             self.assertEqual(win.apps.item(0, 0).text(), "Other")
-            clean.assert_not_called()
-            close.assert_not_called()
-            startup.assert_not_called()
-            prefs.return_value.setValue.assert_not_called()
-            win.memory_modes[2].click()
+            win.trim_button.click()
+            self.wait(win)
+            self.assertEqual([call.args[0] for call in trim.call_args_list[1:]], [procs[101], procs[103]])
+            for call in (clean, close, w.m.set_start_app, prefs.return_value.setValue):
+                call.assert_not_called()
+            win.memory_modes[1].click()
             self.assertTrue(win.apps.isColumnHidden(7))
             self.assertIsNone(win.apps.cellWidget(0, 7))
-            win.close()
-            app.processEvents()
 
     def test_close_button_requires_confirmation_and_same_windows(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        proc = Mock(pid=101, exe=Mock(return_value="C:/Demo/Demo.exe"),
-                    username=Mock(return_value=w.psutil.Process().username()))
-        with patch.object(w.Dashboard, "reload"), patch.object(w, "window_map", return_value={101:{1}}), \
+        with patch.object(w, "window_map", return_value={101: {1}}), \
                 patch.object(w.ct.windll.user32, "PostMessageW") as close, \
                 patch.object(w.QMessageBox, "question", return_value=w.QMessageBox.No) as confirm, \
                 patch.object(w.Dashboard, "error") as error:
-            win = w.Dashboard()
-            win.metrics((0, w.psutil.virtual_memory(), {}, {}, [("Demo.exe",101,0,20)], {101:proc}))
+            win = self.window()
+            win.metrics((0, w.psutil.virtual_memory(), {}, {}, [("Demo.exe", 101, 0, 20)], {101: process(101, "Demo")}))
             win.tabs.setCurrentIndex(3)
             button = win.apps.cellWidget(0, 7).layout().itemAt(1).widget()
             button.click()
@@ -185,187 +274,18 @@ class DashboardTests(unittest.TestCase):
                 button.click()
             error.assert_called_once()
             close.assert_not_called()
-            win.close()
-            app.processEvents()
-
-    def test_memory_app_registration(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        proc = Mock(pid=101)
-        proc.exe.return_value = r"C:\Example\App.exe"
-        proc.name.return_value = "App.exe"
-        proc.username.return_value = w.psutil.Process().username()
-        metrics = (1, w.psutil.virtual_memory(), {}, {}, [("App.exe",101,0,20)], {101: proc})
-        with tempfile.TemporaryDirectory() as folder, patch.object(w, "window_map", return_value={101:{999}}), \
-                patch.object(w.ct.windll.user32, "IsIconic", return_value=True) as minimized, \
-                patch.object(w, "QSettings", return_value=w.QSettings(folder+"/prefs.ini", w.QSettings.IniFormat)), \
-                patch.object(w.Dashboard, "reload"), patch.object(w.QMessageBox,"question",return_value=w.QMessageBox.Yes):
-            win = w.Dashboard()
-            win.metrics(metrics)
-            self.assertFalse(win.pending)
-            self.assertFalse(win.minimized)
-            win.action_links["trim"].click()
-            self.assertEqual(win.tabs.currentIndex(), 3)
-            self.assertTrue(win.memory_modes[1].isChecked())
-            combo = win.apps.cellWidget(0, 7)
-            self.assertEqual(combo.currentText(), "등록 안 함")
-            combo.activated.emit(1)
-            self.assertEqual(combo.currentText(), "RAM 줄이기")
-            self.assertIn(101, win.minimized)
-            combo.activated.emit(2)
-            self.assertEqual(combo.currentText(), "창 닫기")
-            win.close()
-            win = w.Dashboard()
-            win.metrics(metrics)
-            self.assertIn(101, win.pending)
-            self.assertFalse(win.minimized)
-            minimized.return_value = False
-            win.refresh_targets()
-            self.assertFalse(win.pending)
-            win.action_links["close_choice"].click()
-            win.apps.cellWidget(0, 7).activated.emit(0)
-            self.assertFalse(win.remembered)
-            win.metrics(metrics)
-            self.assertFalse(win.pending)
-            win.close()
-            app.processEvents()
-
-    def test_native_scan_and_folder_totals(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            sub = root / "한글 경로"
-            sub.mkdir()
-            (sub / "하위").mkdir()
-            (sub / "하위" / "a.TMP").write_bytes(b"123456")
-            (sub / "b.txt").write_bytes(b"123")
-            (root / "c.log").write_bytes(b"12")
-            rows, errors = w.m.disk_space(root)
-            self.assertEqual(errors, 0)
-            self.assertEqual(rows, [("한글 경로", 9, 2), ("현재 폴더의 파일", 2, 1)])
-            subprocess.run(["attrib", "+o", sub / "b.txt"], check=True)     # only in the cloud
-            self.assertEqual(w.m.disk_space(root)[0][0], ("한글 경로", 6, 2))
-
-    def test_drive_switch(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        disk = Mock(free=200, total=300)
-        with patch.object(w, "drives", return_value=[("C:\\",disk),("D:\\",disk)]), \
-                patch.object(w.Dashboard, "reload"), patch.object(w, "usage"):
-            win = w.Dashboard()
-            win.display_files(([(TEMP, Path("C:/a.tmp"), (5,0,0,0,0)), (TEMP, Path("D:/b.tmp"), (3,0,0,0,0))], 0))
-            win.drives.setCurrentIndex(1)
-            self.assertIn("3.0 B",win.review.text())
-            win.review_drive()
-            self.assertEqual([p.drive for _,p,_ in win.visible_checked()], ["D:"])
-            with patch.object(w.m, "disk_space", return_value=([("sample",100,1)],0)) as scan:
-                win.scan_drive()
-                self.assertTrue(win.worker.wait(3000))
-                app.processEvents()
-                self.assertEqual(scan.call_args.args[0], Path("D:/"))
-                self.assertEqual(win.space.rowCount(),1)
-            win.close()
-
-    def test_folder_deletion_requires_explicit_permanent_choice(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        disk = Mock(free=100, total=200)
-        with patch.object(w, "drives", return_value=[("D:\\", disk)]), patch.object(w.Dashboard, "reload"), \
-                patch.object(w, "recycle_info", return_value=None), \
-                patch.object(w.m, "remove_folder", side_effect=[False, False, True]) as remove:
-            win = w.Dashboard()
-            win.setAttribute(w.Qt.WA_DontShowOnScreen)
-            win.show()
-            win.tabs.setCurrentIndex(4)
-            win.folder_path = Path("D:/")
-            rows = [("demo", 60 << 30, 2), ("Windows", 1000, 3), (w.m.FILE_SUMMARY, 100, 1)]
-            win.show_space((rows, 0, {"demo": (1, 2), "Windows": "보호 폴더"}))
-            for i in (1, 2):
-                win.space.selectRow(i)
-                self.assertFalse(win.folder_delete.isEnabled())
-            win.space.selectRow(0)
-            self.assertTrue(win.folder_delete.isEnabled())
-            def wait():
-                self.assertTrue(win.worker.wait(5000))
-                app.processEvents()
-                app.processEvents()
-            with patch.object(win, "folder_choice", side_effect=[None, "trash", None, "trash", "erase"]) as ask:
-                win.folder_delete.click()
-                remove.assert_not_called()
-                win.folder_delete.click()
-                wait()
-                ask.assert_called_with(Path("D:/demo"), 60 << 30, 2, True)
-                remove.assert_called_once_with(Path("D:/demo"), (1, 2), 60 << 30, 2, permanent=False)
-                self.assertEqual(win.space.rowCount(), 3)
-                win.folder_delete.click()
-                wait()
-                wait()
-                self.assertEqual([call.kwargs["permanent"] for call in remove.call_args_list], [False, False, True])
-                self.assertIn("영구 삭제", win.space_total.text())
-                self.assertEqual(win.space.rowCount(), 2)
-                self.assertFalse(win.folder_delete.isEnabled())
-            win.close()
-            app.processEvents()
-
-    def test_folder_warning_cancel_is_default_even_when_trash_fails(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        with patch.object(w.Dashboard, "reload"):
-            win = w.Dashboard()
-            for failed in (False, True):
-                seen = []
-                def cancel():
-                    box = app.activeModalWidget()
-                    seen.append((box.defaultButton().text(), box.informativeText(), box.text(),
-                                 [button.text() for button in box.buttons()]))
-                    box.defaultButton().click()
-                w.QTimer.singleShot(0, cancel)
-                path = Path("D:/Demo/backup")
-                self.assertIsNone(win.folder_choice(path, 60 << 30, 2, failed))
-                default, warning, summary, buttons = seen[0]
-                self.assertEqual(default, "취소")
-                self.assertIn("복원할 수 없습니다", warning)
-                self.assertIn(str(path), summary)
-                self.assertIn("60.0 GB", summary)
-                self.assertIn("영구 삭제", buttons)
-                self.assertEqual("휴지통으로 보내기" in buttons, not failed)
-            win.close()
-            app.processEvents()
 
     def test_no_close_when_one_window_is_active(self):
         proc = Mock(pid=33)
         proc.exe.return_value = "D:/example.exe"
-        with patch.object(w,"close_targets",return_value={101,102}), \
-                patch.object(w,"window_map",return_value={33:{101,102}}), \
-                patch.object(w.ct.windll.user32,"IsIconic",side_effect=[True,False]):
-            self.assertFalse(w.still_minimized(proc,{101,102}))
-
-    def test_drive_bin_is_separate_and_requires_confirmation(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        self.assertIsNone(w.recycle_info(""))
-        self.assertIsNone(w.recycle_info(None))
-        self.assertIsNone(w.recycle_info("D:/folder"))
-        info = Mock(size=123, items=1)
-        with patch.object(w.ct.windll.shell32, "SHEmptyRecycleBinW", return_value=0) as empty, \
-                patch.object(w, "recycle_info", return_value=info), \
-                patch.object(w, "drives", return_value=[("D:\\",Mock(free=200,total=300))]), \
-                patch.object(w.Dashboard, "reload"), \
-                patch.object(w.QMessageBox, "warning", return_value=w.QMessageBox.No) as question:
-            win = w.Dashboard()
-            win.empty_drive_bin()
-            empty.assert_not_called()
-            question.return_value = w.QMessageBox.Yes
-            win.empty_drive_bin()
-            self.assertEqual(empty.call_args.args[1:], ("D:\\", 0))
-            win.close()
-            app.processEvents()
-
-    def test_changed_window_and_startup_are_skipped(self):
-        with patch.object(w, "close_targets", return_value={12}), \
-                patch.object(w.m, "set_start_app", side_effect=ValueError), \
-                patch.object(w.m, "scan", return_value=([],0)), patch.object(w, "usage"):
-            report = w.run_plan([], [start_app()], [(None, {15}, "demo")])
-            self.assertEqual(report[:5], (0,0,0,0,2))
+        with patch.object(w, "close_targets", return_value={101, 102}), \
+                patch.object(w, "window_map", return_value={33: {101, 102}}), \
+                patch.object(w.ct.windll.user32, "IsIconic", side_effect=[True, False]):
+            self.assertFalse(w.still_minimized(proc, {101, 102}))
 
     def test_ram_button_reaches_every_process_of_the_app(self):
-        me = w.psutil.Process().username()
         processes = [Mock(pid=pid, exe=Mock(return_value=f"C:/Demo/{name}.exe"), username=Mock(return_value=user))
-                     for pid, name, user in [(1, "app", me), (2, "app", me), (3, "other", me), (4, "app", "another")]]
+                     for pid, name, user in [(1, "app", ME), (2, "app", ME), (3, "other", ME), (4, "app", "another")]]
         processes.append(Mock(pid=5, exe=Mock(side_effect=w.psutil.AccessDenied(5))))
         kernel = w.ct.windll.kernel32
         with patch.object(w, "still_minimized", return_value=True), \
@@ -378,96 +298,121 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((trim.call_count, closed.call_count), (2, 2))
 
     def test_closing_waits_only_while_something_is_being_changed(self):
-        app = w.QApplication.instance() or w.QApplication([])
         jobs = ("overview", (([], 0), NO_APPS, []), True), ("cleaned", ((0, 0), 0, ([], 0)), False)
         for name, result, closes in jobs:
-            with patch.object(w.Dashboard, "reload"), patch.object(w.QMessageBox, "information"):
-                win = w.Dashboard()
-                win.setAttribute(w.Qt.WA_DontShowOnScreen)
-                win.show()
+            with patch.object(w.QMessageBox, "information"):
+                win = self.window()
                 ready = Event()
                 win.job(lambda: ready.wait(5) and result, getattr(win, name), "test")
                 win.close()
                 self.assertTrue(win.isVisible())
                 ready.set()
                 self.assertTrue(win.worker.wait(5000))
-                app.processEvents()
+                self.app.processEvents()
                 self.assertEqual(win.isVisible(), not closes, name)
-                win.close()
-                app.processEvents()
 
     def test_windows_settings(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        make = w.tuning.Setting
         w.tuning.settings.return_value = [
-            make("offers", "추천", "설명", False, "켜짐", "끄기", True), make("recording", "녹화", "설명", True, "꺼짐", "", True),
-            make("animation", "움직임", "설명", False, "켜짐", "끄기"),
-            make("hibernation", "절전", "설명", False, "켜짐", "끄기", admin=True)]
-        with patch.object(w.Dashboard, "reload"), patch.object(w.m, "ADMIN", False), \
-                patch.object(w.Dashboard, "reopen_as_admin") as admin, patch.object(w.os, "startfile") as opened, \
+            make("offers", "추천 끄기", "설명", False, True), make("recording", "녹화 끄기", "설명", True, True, fixed=True),
+            make("animation", "움직임 끄기", "설명", False), make("hibernation", "절전 끄기", "설명", False, admin=True)]
+        with patch.object(w.m, "ADMIN", False), patch.object(w.Dashboard, "reopen_as_admin") as admin, \
+                patch.object(w.os, "startfile") as opened, \
                 patch.object(w.QMessageBox, "question", return_value=w.QMessageBox.No) as ask:
-            win = w.Dashboard()
+            win = self.window()
             win.problems = [("문제", "설명", "dfrgui.exe"), ("공간", "설명", "drives")]
             win.tabs.setCurrentIndex(5)
-            def press(name):
+            def control(name):
                 rows = [win.setting_rows.itemAt(i).widget() for i in range(win.setting_rows.count())]
-                buttons = [b for row in rows if row for b in row.findChildren(w.QPushButton)]
-                next(b for b in buttons if b.accessibleName() == name).click()
+                found = [c for row in rows if row for kind in (w.QPushButton, w.QCheckBox) for c in row.findChildren(kind)]
+                return next(c for c in found if c.accessibleName() == name)
             self.assertEqual(win.tune.text(), "권장 설정 1개 적용")
-            self.assertIn("2개", win.tune_summary.text())
-            press("움직임 끄기")
+            self.assertIn("2개", win.advice.text())
+            self.assertFalse(control("녹화 끄기").isEnabled())      # was so before
+            control("움직임 끄기").click()
             w.tuning.change.assert_called_once_with("animation", True)
-            press("절전 끄기")
+            control("절전 끄기").click()
             admin.assert_called_once()
+            self.assertFalse(control("절전 끄기").isChecked())
             win.tune.click()
-            self.assertEqual(w.tuning.change.call_count, 1)
-            ask.return_value = w.QMessageBox.Yes
-            win.tune.click()
+            ask.assert_not_called()
             w.tuning.change.assert_called_with("offers", True)
             with patch.object(w.m, "ADMIN", True):
-                ask.return_value = w.QMessageBox.No
-                press("절전 끄기")
+                control("절전 끄기").click()
                 self.assertEqual(w.tuning.change.call_count, 2)
                 ask.return_value = w.QMessageBox.Yes
-                press("절전 끄기")
+                control("절전 끄기").click()
                 w.tuning.change.assert_called_with("hibernation", True)
-            press("문제 열기")
+            control("문제 열기").click()
             self.assertEqual(opened.call_args.args[0].name, "dfrgui.exe")
-            press("공간 열기")
+            self.assertTrue(win.untune.isHidden())
+            w.tuning.settings.return_value = [make("offers", "추천 끄기", "설명", True, True)]
+            win.show_settings()
+            win.untune.click()
+            w.tuning.change.assert_called_with("offers", False)
+            w.tuning.settings.return_value = [make("offers", "추천 끄기", "설명", False, True)]
+            win.show_settings()
+            win.summary()
+            self.assertEqual(win.plan["setting"], [])       # not offered again
+            control("공간 열기").click()
             self.assertEqual(win.tabs.currentIndex(), 4)
-            win.close()
-            app.processEvents()
 
-    def test_startup_apps_for_all_users_need_an_administrator(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        own, shared = start_app("KakaoTalk"), start_app("RtkAudUService", w.m.MACHINE)
-        w.m.start_apps.return_value = [own, shared, start_app("Steam", on=False)]
-        with patch.object(w.Dashboard, "reload"), patch.object(w.m, "ADMIN", False), \
-                patch.object(w.Dashboard, "reopen_as_admin") as admin, \
-                patch.object(w.QMessageBox, "question", return_value=w.QMessageBox.Yes):
-            win = w.Dashboard()
-            win.load_startup()
-            self.assertEqual([win.startup.item(i, 0).text() for i in range(3)], ["KakaoTalk", "Realtek 오디오", "Steam"])
-            win.startup.item(1, 0).setCheckState(w.Qt.Checked)
-            win.pause.click()
+    def test_start_apps(self):
+        own, shared, spare = start_app("KakaoTalk"), start_app("RtkAudUService", w.m.MACHINE), start_app("Steam")
+        w.m.start_apps.side_effect = lambda: [own, shared, spare, start_app("Spotify", on=False)]
+        with patch.object(w.m, "ADMIN", False), patch.object(w.Dashboard, "reopen_as_admin") as admin:
+            win = self.window()
+            win.tabs.setCurrentIndex(2)
+            def switch(row):
+                return win.startup.cellWidget(row, 3).findChild(w.QCheckBox)
+            self.assertEqual([(win.startup.item(i, 0).text(), win.startup.item(i, 1).text(), switch(i).isChecked())
+                              for i in range(4)], [("Steam", "꺼도 됨", True), ("KakaoTalk", "", True),
+                                                   ("Realtek 오디오", "", True), ("Spotify", "", False)])
+            switch(2).click()
             admin.assert_called_once()
             w.m.set_start_app.assert_not_called()
-            win.startup.item(1, 0).setCheckState(w.Qt.Unchecked)
-            win.startup.item(0, 0).setCheckState(w.Qt.Checked)
-            win.pause.click()
+            self.assertTrue(switch(2).isChecked())
+            switch(1).click()
             w.m.set_start_app.assert_called_once_with(own, False)
-            win.close()
-            app.processEvents()
+            self.assertFalse(switch(1).isChecked())
+            win.spare_button.click()
+            w.m.set_start_app.assert_called_with(spare, False)
+            switch(3).click()
+            self.assertEqual(w.m.set_start_app.call_args.args[1], True)
+            self.assertFalse(win.choices["start:Spotify"])      # wanted, so it is not offered
+
+    def test_theme_is_chosen_and_kept(self):
+        win = self.window()
+        self.assertTrue(win.theme_buttons[0].isChecked())       # follows Windows until something is chosen
+        for index, name in ((2, "dark"), (1, "light")):
+            win.theme_buttons[index].click()
+            self.assertEqual(self.app.styleHints().colorScheme().name.lower(), name)
+            self.assertEqual(w.dashboard.colors, w.dashboard.THEMES[name])
+            again = self.window()
+            self.assertTrue(again.theme_buttons[index].isChecked())
+            again.files.ensurePolished()
+            self.assertEqual(again.files.font().families(), w.dashboard.font().families())
+        win.theme_buttons[0].click()
+        self.assertEqual(win.settings.value("theme"), "")
+
+    def test_text_is_readable_in_both_themes(self):
+        def light(color):
+            parts = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+            r, g, b = [c / 12.92 if c <= .04 else ((c + .055) / 1.055) ** 2.4 for c in parts]
+            return .2126 * r + .7152 * g + .0722 * b + .05
+        pairs = [("ink", "bg panel side field quiet soft track", 5.5), ("muted", "bg panel side quiet soft track", 5.5),
+                 ("accent", "bg panel soft field", 5.5), ("danger", "panel field alert", 5.5), ("#ffffff", "hero primary hover", 4.5)]
+        for name, theme in w.dashboard.THEMES.items():
+            for text, places, least in pairs:
+                for place in places.split():
+                    values = sorted((light(theme.get(text, text)), light(theme[place])))
+                    self.assertGreaterEqual(values[1] / values[0], least, (name, text, place))
 
     def test_reopening_as_administrator(self):
-        app = w.QApplication.instance() or w.QApplication([])
-        with patch.object(w.Dashboard, "reload"), patch.object(w.Dashboard, "error") as error, \
+        with patch.object(w.Dashboard, "error") as error, \
                 patch.object(w.m, "can_elevate", return_value=False) as possible, patch.dict(w.os.environ), \
                 patch.object(w.QMessageBox, "question", return_value=w.QMessageBox.Yes), \
                 patch.object(w.ct.windll.shell32, "ShellExecuteW", return_value=5) as start:
-            win = w.Dashboard()
-            win.setAttribute(w.Qt.WA_DontShowOnScreen)
-            win.show()
+            win = self.window()
             win.reopen_as_admin()
             error.assert_called_once()
             start.assert_not_called()
@@ -478,4 +423,3 @@ class DashboardTests(unittest.TestCase):
             win.reopen_as_admin()
             self.assertFalse(win.isVisible())
             self.assertEqual(start.call_args.args[1], "runas")
-            app.processEvents()

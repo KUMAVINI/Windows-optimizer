@@ -1,95 +1,158 @@
-use std::{env, fs, io, path::{Path, PathBuf}, os::windows::fs::MetadataExt,
-          sync::{Mutex, atomic::{AtomicUsize, Ordering}}, thread};
+//! wincheck_scan tree <folder> <bytes>   What takes the space below a folder:
+//!     P  files  bytes                              progress, a few times per second
+//!     D  depth  bytes  files  changed  name        a folder of at least <bytes>, before what is in it
+//!     F  depth  bytes  1      changed  name        a file of at least <bytes>
+//!     S  skipped                                   the end, with the number of entries left out
+//! wincheck_scan gpu                     Graphics memory of every process
+
+use std::{collections::HashMap, env, fs, io::{self, BufWriter, Write}, path::{Path, PathBuf}, time::Duration,
+          os::windows::fs::MetadataExt, sync::Mutex, thread};
 
 mod gpu_counters;
 const REPARSE_POINT: u32 = 0x400;
 // Offline or fetched on access: the contents are in the cloud and take no space here.
 const ONLINE_ONLY: u32 = 0x1000 | 0x40_0000;
 
+struct Entry {
+    parent: usize,
+    name: String,
+    size: u64,
+    files: u64,
+    changed: u64,
+}
+
 #[derive(Default)]
-struct Batch {
-    dirs: Vec<(PathBuf, usize)>,
-    totals: Vec<(u64, u64)>,
+struct Found {
+    dirs: Vec<PathBuf>,
+    large: Vec<Entry>,
+    size: u64,
+    files: u64,
+    changed: u64,
     skipped: u64,
 }
 
-fn read(dir: &Path, group: usize, out: &mut Batch) -> io::Result<()> {
+#[derive(Default)]
+struct State {
+    queue: Vec<(PathBuf, usize)>,
+    busy: usize,
+    folders: Vec<Entry>,    // every folder comes after the one it is in
+    large: Vec<Entry>,
+    files: u64,
+    size: u64,
+    skipped: u64,
+}
+
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.replace(|c: char| c.is_control(), "\u{fffd}")
+}
+
+fn read(dir: &Path, id: usize, limit: u64) -> io::Result<Found> {
     if fs::symlink_metadata(dir)?.file_attributes() & REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut size = 0;
-    let mut count = 0;
+    let mut found = Found::default();
     for item in fs::read_dir(dir)? {
-        let Ok(entry) = item else { out.skipped += 1; continue };
-        let Ok(meta) = entry.metadata() else { out.skipped += 1; continue };
+        let Ok(entry) = item else { found.skipped += 1; continue };
+        let Ok(meta) = entry.metadata() else { found.skipped += 1; continue };
         if meta.file_attributes() & REPARSE_POINT != 0 {
-            out.skipped += 1;
+            found.skipped += 1;
         } else if meta.is_dir() {
-            out.dirs.push((entry.path(), group));
+            found.dirs.push(entry.path());
         } else {
-            if meta.file_attributes() & ONLINE_ONLY == 0 { size += meta.len(); }
-            count += 1;
+            let size = if meta.file_attributes() & ONLINE_ONLY == 0 { meta.len() } else { 0 };
+            let changed = meta.last_write_time();
+            found.size += size;
+            found.files += 1;
+            found.changed = found.changed.max(changed);
+            if size >= limit {
+                found.large.push(Entry { parent: id, name: name(&entry.path()), size, files: 1, changed });
+            }
         }
     }
-    out.totals[group].0 += size;
-    out.totals[group].1 += count;
-    Ok(())
+    Ok(found)
+}
+
+fn work(state: &Mutex<State>, limit: u64) {
+    loop {
+        let mut s = state.lock().unwrap();
+        let Some((dir, id)) = s.queue.pop() else {
+            if s.busy == 0 { return; }
+            drop(s);
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        s.busy += 1;
+        drop(s);
+        let found = read(&dir, id, limit);
+        let mut s = state.lock().unwrap();
+        s.busy -= 1;
+        let Ok(found) = found else { s.skipped += 1; continue };
+        s.files += found.files;
+        s.size += found.size;
+        s.skipped += found.skipped;
+        s.large.extend(found.large);
+        let folder = &mut s.folders[id];
+        (folder.size, folder.files, folder.changed) = (found.size, found.files, found.changed);
+        for dir in found.dirs {
+            let next = s.folders.len();
+            s.folders.push(Entry { parent: id, name: name(&dir), size: 0, files: 0, changed: 0 });
+            s.queue.push((dir, next));
+        }
+    }
 }
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let mode = args.next().unwrap_or_default();
     if mode == "gpu" { return gpu_counters::sample(); }
-    let root = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-    let root = Path::new(&root);
-    if !root.is_absolute() || mode != "space" {
+    let root = PathBuf::from(args.next().ok_or(io::ErrorKind::InvalidInput)?);
+    let limit = args.next().and_then(|n| n.to_str()?.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
+    if !root.is_absolute() || mode != "tree" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut first = Batch::default();
-    first.totals.push((0, 0));
-    read(root, 0, &mut first)?;
-    let mut totals = vec![(String::from("현재 폴더의 파일"), 0u64, 0u64)];
-    for (path, index) in &mut first.dirs {
-        *index = totals.len();
-        totals.push((path.file_name().unwrap().to_string_lossy().into_owned(), 0, 0));
-    }
-    let queue = Mutex::new(std::mem::take(&mut first.dirs));
-    let busy = AtomicUsize::new(0);
-    let mut batches = vec![first];
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
-            let mut batch = Batch::default();
-            batch.totals.resize(totals.len(), (0, 0));
-            loop {
-                let mut q = queue.lock().unwrap();
-                if let Some((dir, group)) = q.pop() {
-                    busy.fetch_add(1, Ordering::Relaxed);
-                    drop(q);
-                    if read(&dir, group, &mut batch).is_err() { batch.skipped += 1; }
-                    let mut q = queue.lock().unwrap();
-                    q.append(&mut batch.dirs);
-                    busy.fetch_sub(1, Ordering::Relaxed);
-                } else if busy.load(Ordering::Relaxed) == 0 {
-                    break;
-                } else {
-                    drop(q);
-                    thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-            batch
-        })).collect();
-        for worker in workers { batches.push(worker.join().unwrap()); }
+    fs::read_dir(&root)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let state = Mutex::new(State {
+        folders: vec![Entry { parent: 0, name: String::new(), size: 0, files: 0, changed: 0 }],
+        queue: vec![(root, 0)], ..State::default()
     });
-    let mut skipped = 0;
-    for batch in batches {
-        skipped += batch.skipped;
-        for (id, (size, count)) in batch.totals.into_iter().enumerate() {
-            totals[id].1 += size;
-            totals[id].2 += count;
+    thread::scope(|scope| -> io::Result<()> {
+        let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| work(&state, limit))).collect();
+        for tick in 1u64.. {
+            thread::sleep(Duration::from_millis(10));
+            if workers.iter().all(|worker| worker.is_finished()) { break; }
+            if tick % 20 == 0 {
+                let (files, size) = { let s = state.lock().unwrap(); (s.files, s.size) };
+                writeln!(out, "P\t{files}\t{size}")?;
+                out.flush()?;
+            }
         }
+        Ok(())
+    })?;
+
+    let State { mut folders, large, skipped, .. } = state.into_inner().unwrap();
+    for id in (1..folders.len()).rev() {
+        let (parent, size, files, changed) = (folders[id].parent, folders[id].size, folders[id].files, folders[id].changed);
+        let above = &mut folders[parent];
+        above.size += size;
+        above.files += files;
+        above.changed = above.changed.max(changed);
     }
-    totals.sort_unstable_by_key(|item| std::cmp::Reverse(item.1));
-    for (name, size, count) in totals { println!("D\t{size}\t{count}\t{name}"); }
-    println!("S\t{skipped}");
-    Ok(())
+    let mut inside: HashMap<usize, Vec<usize>> = HashMap::new();
+    for id in 1..folders.len() {
+        if folders[id].size >= limit { inside.entry(folders[id].parent).or_default().push(id); }
+    }
+    let mut files: HashMap<usize, Vec<&Entry>> = HashMap::new();
+    for file in &large { files.entry(file.parent).or_default().push(file); }
+    let mut line = |kind: char, depth: usize, e: &Entry|
+        writeln!(out, "{kind}\t{depth}\t{}\t{}\t{}\t{}", e.size, e.files, e.changed, e.name);
+    let mut pending = vec![(0, 0)];
+    while let Some((id, depth)) = pending.pop() {
+        line('D', depth, &folders[id])?;
+        for file in files.get(&id).into_iter().flatten() { line('F', depth + 1, file)?; }
+        pending.extend(inside.get(&id).into_iter().flatten().map(|&child| (child, depth + 1)));
+    }
+    writeln!(out, "S\t{skipped}")?;
+    out.flush()
 }

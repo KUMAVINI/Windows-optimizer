@@ -42,10 +42,10 @@ class SettingTests(unittest.TestCase):
         for key, row in shown.items():
             if not row.tuned:
                 t.change(key, True)
-                self.assertEqual((self.rows()[key].tuned, self.rows()[key].action), (True, "되돌리기"), key)
+                self.assertEqual((self.rows()[key].tuned, self.rows()[key].fixed), (True, False), key)
         self.assertNotEqual(self.everything(), before)
         for key, row in self.rows().items():
-            if row.action:
+            if not row.fixed:
                 t.change(key, False)
         self.assertEqual(self.everything(), before)
         self.assertEqual(self.rows(), shown)
@@ -63,7 +63,7 @@ class SettingTests(unittest.TestCase):
 
     def test_choices_of_the_user_are_not_undone(self):
         self.pc["moving"] = False
-        self.assertEqual((self.rows()["animation"].tuned, self.rows()["animation"].action), (True, ""))
+        self.assertEqual((self.rows()["animation"].tuned, self.rows()["animation"].fixed), (True, True))
         with self.assertRaises(ValueError):
             t.change("animation", False)
         self.assertFalse(self.pc["moving"])
@@ -73,7 +73,7 @@ class SettingTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 t.change("hibernation", True)
         self.assertEqual(t.values(t.USER, t.SAVED), [])
-        self.assertEqual(self.rows()["hibernation"].action, "끄기")
+        self.assertFalse(self.rows()["hibernation"].tuned)
 
     def test_power_mode(self):
         self.assertTrue(self.rows()["power"].recommended)

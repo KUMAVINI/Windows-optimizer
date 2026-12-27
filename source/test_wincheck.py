@@ -38,14 +38,47 @@ def delete_key(key):
 
 
 class MaintenanceTests(unittest.TestCase):
-    def test_folder_guards(self):
+    def test_guards(self):
         root = Path("C:/")
-        for name in ("..", ".", "../other", "D:/docs", "C:other", "name.", "nul", m.FILE_SUMMARY):
-            self.assertIsNone(m.folder_path(root, name))
-        for path in (root, root/"Windows"/"System32", root/"Users", root/"Program Files",
-                     root/"$Recycle.Bin", Path.home(), Path(m.__file__).parent, *m.personal_folders()):
-            with self.assertRaises(ValueError):
-                m.folder_stamp(path)
+        for path in (root, root/"docs"/".."/"other", Path("C:other"), Path("//server/share/docs"), root/"name.", root/"nul",
+                     root/"Windows"/"System32", root/"Users", root/"Users"/"Somebody", root/"Program Files"/"App",
+                     root/"$Recycle.Bin", root/"pagefile.sys", Path.home(), m.TEMP, Path(m.__file__).parent,
+                     *m.personal_folders()):
+            for check in (m.guard, m.identify):
+                with self.assertRaises(ValueError, msg=path):
+                    check(path)
+
+    def test_analysis(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sub = root/"한글 경로"
+            (sub/"하위").mkdir(parents=True)
+            for path, data in ((sub/"하위"/"a.TMP", b"123456"), (sub/"b.txt", b"123"), (root/"c.log", b"12")):
+                path.write_bytes(data)
+            tree, skipped = m.analyze(root, limit=3)
+            self.assertEqual((tree.path, tree.size, tree.files, skipped), (root, 11, 3, 0))
+            item, = tree.children       # the small file is only counted
+            self.assertEqual((item.path, item.size, item.files), (sub, 9, 2))
+            self.assertEqual({file.path: file.size for file in tree.large_files()}, {sub/"하위"/"a.TMP": 6, sub/"b.txt": 3})
+            self.assertAlmostEqual((item.changed - 116444736000000000) / 1e7, time.time(), delta=60)
+            next(file for file in item.children if file.name == "b.txt").drop()
+            self.assertEqual((item.size, item.files, tree.size, tree.files), (6, 1, 8, 2))
+            subprocess.run(["attrib", "+o", sub/"b.txt"], check=True)       # only in the cloud
+            item.update(m.analyze(sub, limit=1)[0])
+            self.assertEqual((item.size, item.files, tree.size, tree.files), (6, 2, 8, 3))
+            self.assertEqual([child.path for child in item.children], [sub/"하위"])
+            with self.assertRaises(OSError):
+                m.analyze(root/"missing")
+
+    def test_analysis_can_be_stopped(self):
+        with patch.object(m.subprocess, "Popen") as start:
+            child = start.return_value.__enter__.return_value
+            child.stdout, child.poll.return_value = [b"P\t5\t100\n", b"P\t9\t200\n"], None
+            seen = []
+            with self.assertRaises(InterruptedError):
+                m.analyze(Path("D:/"), cancelled=lambda: bool(seen), progress=lambda *counts: seen.append(counts))
+            self.assertEqual(seen, [(5, 100)])
+            child.kill.assert_called_once()
 
     def test_delete_only_confirmed_tree(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -56,20 +89,33 @@ class MaintenanceTests(unittest.TestCase):
             (nested/"sample.txt").write_bytes(b"test")
             sibling = root/"keep.txt"
             sibling.write_bytes(b"keep")
-            rows, skipped, stamps = m.folder_report(root, lambda: False)
-            self.assertEqual(skipped, 0)
-            self.assertIn((selected.name, 4, 1), rows)
-            args = selected, stamps[selected.name], 4, 1
-            self.assertEqual(selected.resolve().parent, root)
+            item = next(item for item in m.analyze(root, limit=1)[0].children if item.name == selected.name)
+            args = item.path, m.identify(item.path), item.size, item.files
+            self.assertEqual((args[0], *args[2:]), (selected, 4, 1))
             with patch.object(m, "QFile") as file:
                 file.return_value.moveToTrash.return_value = False
-                self.assertFalse(m.remove_folder(*args, permanent=False))
+                self.assertFalse(m.remove(*args, permanent=False))
                 file.assert_called_once_with(str(selected))
                 self.assertTrue((nested/"sample.txt").is_file())
-                self.assertTrue(m.remove_folder(*args, permanent=True))
+                self.assertTrue(m.remove(*args, permanent=True))
                 file.return_value.moveToTrash.assert_called_once()
             self.assertFalse(selected.exists())
             self.assertEqual(sibling.read_bytes(), b"keep")
+
+    def test_delete_one_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve()/"setup.iso"
+            target.write_bytes(b"1234")
+            args = target, m.identify(target)
+            with open(target, "rb"), self.assertRaisesRegex(ValueError, "아무것도 지우지"):
+                m.remove(*args, 4, 1, permanent=True)
+            with self.assertRaises(m.Changed) as changed:
+                m.remove(*args, 3, 1, permanent=True)
+            now = changed.exception.now
+            self.assertEqual((now.size, now.files, now.children), (4, 1, None))
+            os.chmod(target, stat.S_IREAD)
+            self.assertTrue(m.remove(*args, 4, 1, permanent=True))
+            self.assertEqual(os.listdir(directory), [])
 
     def test_delete_rejects_changed_tree_and_incomplete_scan(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(m, "QFile") as trash, \
@@ -77,19 +123,23 @@ class MaintenanceTests(unittest.TestCase):
             root = Path(directory).resolve()
             target = root/"demo"
             target.mkdir()
-            stamp = m.folder_stamp(target)
-            with patch.object(m, "disk_space", return_value=([], 1)):
-                with self.assertRaises(ValueError):
-                    m.remove_folder(target, stamp, 0, 0, permanent=True)
-            with self.assertRaises(ValueError):
-                m.remove_folder(target, stamp, 42, 1, permanent=True)
+            known = m.identify(target)
+            with patch.object(m, "analyze", return_value=(m.Item("demo", 0, 0, 0, []), 1)):
+                for permanent in (True, False):
+                    with self.assertRaisesRegex(ValueError, "읽을 수 없는"):
+                        m.remove(target, known, 0, 0, permanent=permanent)
+            with self.assertRaises(m.Changed):
+                m.remove(target, known, 42, 1, permanent=True)
+            trash.assert_not_called()
+            m.remove(target, known, 42, 1, permanent=False)     # comes back from the recycle bin if it was a mistake
+            trash.assert_called_once()
             target.rename(root/"previous")
             target.mkdir()
             for permanent in (True, False):
-                with self.assertRaises(ValueError):
-                    m.remove_folder(target, stamp, 0, 0, permanent=permanent)
+                with self.assertRaisesRegex(ValueError, "다른 항목"):
+                    m.remove(target, known, 0, 0, permanent=permanent)
             erase.assert_not_called()
-            trash.assert_not_called()
+            trash.assert_called_once()
 
     def test_folder_link_cannot_escape_selection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -104,10 +154,10 @@ class MaintenanceTests(unittest.TestCase):
             except OSError:
                 self.skipTest("Link creation unavailable")
             with self.assertRaises(ValueError):
-                m.folder_stamp(link)
+                m.identify(link)
             for permanent in (True, False):
                 with self.assertRaises(ValueError):
-                    m.remove_folder(target, m.folder_stamp(target), 0, 0, permanent=permanent)
+                    m.remove(target, m.identify(target), 0, 0, permanent=permanent)
             self.assertEqual((outside/"keep.txt").read_bytes(), b"keep")
 
     def test_delete_reaches_readonly_and_very_long_paths(self):
@@ -127,7 +177,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertGreater(len(deep), 300)
             os.chmod(objects/"ab", stat.S_IREAD)
             subprocess.run(["attrib", "+r", str(objects)], check=True)
-            self.assertTrue(m.remove_folder(target, m.folder_stamp(target), 7, 3, permanent=True))
+            self.assertTrue(m.remove(target, m.identify(target), 7, 3, permanent=True))
             self.assertEqual(os.listdir(root), [])
 
     def test_folder_with_an_open_file_is_not_half_deleted(self):
@@ -137,7 +187,7 @@ class MaintenanceTests(unittest.TestCase):
             for name in ("a.txt", "b.txt", "c.txt"):
                 (target/name).write_bytes(b"1")
             with open(target/"b.txt", "rb"), self.assertRaisesRegex(ValueError, "아무것도 지우지"):
-                m.remove_folder(target, m.folder_stamp(target), 3, 3, permanent=True)
+                m.remove(target, m.identify(target), 3, 3, permanent=True)
             self.assertEqual(len(os.listdir(target)), 3)
 
     def test_cleanup(self):

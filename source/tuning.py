@@ -33,20 +33,17 @@ SWITCHES = {
 BALANCED = UUID("381b4222-f694-41f0-9685-ff5bb260df2e")
 FAST_PLANS = {UUID("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"), UUID("e9a42b02-d5df-448d-aa00-03f14749eb61")}
 FASTEST = UUID("ded574b5-45a0-4f42-8737-46345c09c238")
-MODES = {UUID("3af9b8d9-7c97-431d-ad78-34a8bfea439f"): "성능 향상",
-         UUID("961cc777-2547-4f9d-8174-7d86181b8a7a"): "절전"}
 DRIVE = os.environ.get("SystemDrive", "C:")
 
 
 class Setting(NamedTuple):
     key: str
-    title: str
+    title: str                  # what happens if it is switched on
     note: str
     tuned: bool
-    state: str
-    action: str                 # text of the button; empty if there is nothing to press
     recommended: bool = False
     admin: bool = False
+    fixed: bool = False         # already so without WinCheck, which has nothing to put back
 
 
 def number(path, name, hive=USER):
@@ -105,12 +102,12 @@ def saved(key):
     return next((json.loads(data) for name, data, _ in values(USER, SAVED) if name == key), None)
 
 
-def switch(key, title, note, before, after, action, recommended=False):
+def switch(key, title, note, recommended=False):
     tuned = True
     for path, name, wanted, assumed in SWITCHES[key]:
         now = number(path, name)
         tuned &= (assumed if now is None else now) == wanted
-    return Setting(key, title, note, tuned, after if tuned else before, action, recommended)
+    return Setting(key, title, note, tuned, recommended)
 
 
 def settings():
@@ -123,25 +120,18 @@ def settings():
     if plan in FAST_PLANS or (plan == BALANCED and mode is not None):
         fast = plan in FAST_PLANS or mode == FASTEST
         cost = "배터리가 더 빨리 닳습니다." if battery else "전기를 조금 더 씁니다."
-        rows.append(Setting("power", "전원 모드", "절전보다 속도를 우선합니다. " + cost, fast,
-                            "최고 성능" if fast else MODES.get(mode, "균형"), "최고 성능으로", not battery))
+        rows.append(Setting("power", "전원 모드를 최고 성능으로", "절전보다 속도를 우선합니다. " + cost, fast, not battery))
     rows += [
-        switch("offers", "추천 앱과 광고", "권하는 앱이 저절로 설치되거나 시작 메뉴와 알림에 추천이 뜨는 것을 막습니다.",
-               "켜짐", "꺼짐", "끄기", True),
-        switch("recording", "게임 자동 녹화", "게임하는 동안 계속 녹화해 두는 기능입니다. 꺼도 직접 녹화할 수 있습니다.",
-               "켜짐", "꺼짐", "끄기", True),
-        switch("storage", "저장소 센스", "공간이 부족하면 Windows가 임시 파일과 30일 지난 휴지통 항목을 지웁니다.",
-               "꺼짐", "켜짐", "켜기"),
-        switch("transparency", "투명 효과", "창과 작업 표시줄의 반투명 효과입니다. 끄면 그래픽 부담이 조금 줄어듭니다.",
-               "켜짐", "꺼짐", "끄기"),
-        Setting("animation", "창 애니메이션", "창이 열리고 닫히는 움직임입니다. 끄면 바로 뜨지만 처리 속도는 같습니다.",
-                not moving, "켜짐" if moving else "꺼짐", "끄기"),
-        Setting("hibernation", "최대 절전 파일",
-                f"끄면 {DRIVE}에 {reserved / 2**30:.1f} GB가 생깁니다. 빠른 시작과 최대 절전 모드는 쓸 수 없습니다."
-                if reserved else "빠른 시작과 최대 절전 모드에 쓰는 파일입니다.",
-                not reserved, "켜짐" if reserved else "꺼짐", "끄기", admin=True)]
+        switch("offers", "추천 앱과 광고 끄기", "권하는 앱이 저절로 설치되거나 시작 메뉴와 알림에 추천이 뜨는 것을 막습니다.", True),
+        switch("recording", "게임 자동 녹화 끄기", "게임하는 동안 계속 녹화해 두는 기능입니다. 꺼도 직접 녹화할 수 있습니다.", True),
+        switch("storage", "저장소 센스 켜기", "공간이 부족하면 Windows가 임시 파일과 30일 지난 휴지통 항목을 지웁니다."),
+        switch("transparency", "투명 효과 끄기", "창과 작업 표시줄이 비치지 않게 합니다. 그래픽 부담이 조금 줄어듭니다."),
+        Setting("animation", "창 애니메이션 끄기", "창이 움직임 없이 바로 뜹니다. 처리 속도는 같습니다.", not moving),
+        Setting("hibernation", "최대 절전 모드 끄기",
+                (f"{DRIVE}에 {reserved / 2**30:.1f} GB가 생깁니다. " if reserved else "")
+                + "최대 절전 모드와 빠른 시작은 쓸 수 없습니다.", not reserved, admin=True)]
     # WinCheck undoes only its own changes. Everything else was somebody's choice.
-    return [row._replace(action="되돌리기" if saved(row.key) is not None else "") if row.tuned else row for row in rows]
+    return [row._replace(fixed=row.tuned and saved(row.key) is None) for row in rows]
 
 
 def current(key):

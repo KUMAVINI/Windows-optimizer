@@ -1,23 +1,44 @@
-from PySide6.QtCore import Qt, QRectF, QSize, QTimer, QEvent
-from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QPixmap, QLinearGradient
+import re
+import time
+from pathlib import Path
+from PySide6.QtCore import Qt, QDir, QEvent, QRectF, QSize, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-                               QPushButton, QCheckBox, QStyledItemDelegate, QSizePolicy, QStyle)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
+                               QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget, QWidgetAction)
 
+QDir.addSearchPath("art", str(Path(__file__).with_name("art")))
+
+# Text stands out from what is behind it by at least 5.5:1, on coloured buttons by 4.5:1. A test checks this.
+THEMES = {
+    "light": dict(bg="#f2f4f8", side="#ffffff", panel="#ffffff", field="#ffffff", quiet="#f4f6fb", track="#e7ebf3",
+                  line="#e1e5ed", edge="#cfd6e2", ink="#1c2333", muted="#4d576c", faint="#7d879c", accent="#3547c4",
+                  soft="#e8ecff", primary="#4256d8", hover="#3345c0", danger="#b3263f", alert="#fdebee",
+                  scroll="#c3cad8", hero="#4a5bd2"),
+    "dark": dict(bg="#16181d", side="#1a1d23", panel="#1f2229", field="#272b34", quiet="#262a33", track="#2c313b",
+                 line="#2e333d", edge="#434a58", ink="#e9ecf3", muted="#b4bccb", faint="#7f889a", accent="#a9b6ff",
+                 soft="#2a3052", primary="#5063e0", hover="#5767e6", danger="#ff9dac", alert="#40262d",
+                 scroll="#474e5d", hero="#343f86"),
+}
+colors = dict(THEMES["light"])      # those in use; whatever is painted here looks them up each time
+GRAY, BLUE, RED = "#76829a", "#6a7bf0", "#d9566f"       # icons, clear in both themes
 
 PATHS = {
-    "home": "M3 10L12 3l9 7v10H15v-6H9v6H3Z",
+    "bolt": "M13 2L5 14h6l-1 8 9-12h-7Z",
     "drive": "M3 14L6 5h12l3 9v5H3Z M3 14h18 M17 16.5h.6 M13.5 16.5h.6",
     "file": "M6 3h8l5 5v13H6Z M14 3v6h5 M9 13h7 M9 17h5",
     "start": "M12 2v10 M6 5a9 9 0 1 0 12 0",
     "ram": "M5 5h14v14H5Z M9 9h6v6H9Z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3",
     "reload": "M20 10a8 8 0 1 0 -1 6 M20 4v6h-6",
     "next": "M9 5l7 7-7 7",
-    "back": "M20 12H4 M11 5l-7 7 7 7",
+    "down": "M5 9l7 7 7-7",
+    "up": "M12 20V5 M5 12l7-7 7 7",
+    "open": "M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6",
+    "lock": "M6 11h12v9H6Z M8.5 11V8a3.5 3.5 0 0 1 7 0v3",
     "folder": "M3 6h7l2 2h9v12H3Z M3 11h18",
     "search": "M17 10A7 7 0 1 1 3 10a7 7 0 0 1 14 0 M15 15l6 6",
     "bin": "M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7",
-    "check": "M4 12l5 5L20 6",
     "close": "M5 5l14 14 M19 5L5 19",
     "tune": "M4 7h9 M17 7h3 M15 5v4 M4 12h3 M11 12h9 M9 10v4 M4 17h10 M18 17h2 M16 15v4",
     "shield": "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6Z",
@@ -28,22 +49,56 @@ MARK = """<rect width="24" height="24" rx="7" fill="#4559e7"/>
 <path d="M7 5l.8 2.2L10 8l-2.2.8L7 11l-.8-2.2L4 8l2.2-.8Z" fill="#b8fafa"/>"""
 
 
-def icon(name, color="#56617b"):
+def icon(name, color=GRAY, gap=0):
+    """The gap is empty room on the right of the symbol, or on its left if negative. A symbol is 24 wide."""
+    width = 24 + abs(gap)
     body = MARK if name == "logo" else (
         f'<path d="{PATHS[name]}" fill="none" stroke="{color}" stroke-width="1.8" '
         'stroke-linecap="round" stroke-linejoin="round"/>')
-    svg = QSvgRenderer(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>'.encode())
-    pix = QPixmap(96, 96)
-    pix.fill(Qt.transparent)
-    with QPainter(pix) as painter:
-        svg.render(painter)
-    return QIcon(pix)
+    svg = QSvgRenderer(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min(gap, 0)} 0 {width} 24">{body}</svg>'.encode())
+    result = QIcon()
+    for side in (16, 20, 22, 24, 30, 33, 44, 66, 96):       # drawn for each size, so that thin lines stay sharp
+        pix = QPixmap(side * width // 24, side)
+        pix.fill(Qt.transparent)
+        with QPainter(pix) as painter:
+            svg.render(painter)
+        result.addPixmap(pix)
+    return result
+
+
+def mark(button, name, color=GRAY, side=18, gap=8):
+    button.setIcon(icon(name, color, gap))
+    button.setIconSize(QSize(side * (24 + abs(gap)) // 24, side))
+
+
+def font():
+    """Without hinting, thin Korean strokes and the gaps between letters stay even."""
+    result = QFont(["Segoe UI", "Malgun Gothic"])
+    result.setPixelSize(15)
+    result.setHintingPreference(QFont.PreferNoHinting)
+    return result
+
+
+def use_theme(choice):
+    """Switch to "light" or "dark". Anything else follows the setting of Windows."""
+    schemes = {"light": Qt.ColorScheme.Light, "dark": Qt.ColorScheme.Dark}
+    QApplication.styleHints().setColorScheme(schemes.get(str(choice), Qt.ColorScheme.Unknown))
+    paint_theme()
+
+
+def paint_theme():
+    app = QApplication.instance()
+    colors.update(THEMES["dark" if app.styleHints().colorScheme() == Qt.ColorScheme.Dark else "light"])
+    style = re.sub(r"@(\w+)", lambda name: colors[name[1]], STYLE)
+    if app.styleSheet() != style:       # setting it draws every window again
+        app.setStyleSheet(style)
+    app.setFont(font())     # last, because a new theme or style brings back the fonts of Windows
 
 
 class Spinner(QWidget):
     def __init__(self):
         super().__init__()
-        self.setFixedSize(21, 21)
+        self.setFixedSize(22, 22)
         self.timer = QTimer(self, interval=35)
         self.timer.timeout.connect(self.advance)
         self.angle = 0
@@ -64,10 +119,24 @@ class Spinner(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor("#dce4fc"), 3))
-        p.drawEllipse(3, 3, 15, 15)
-        p.setPen(QPen(QColor("#4356dc"), 3, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(3, 3, 15, 15, -self.angle*16, 110*16)
+        p.setPen(QPen(QColor(colors["track"]), 3))
+        p.drawEllipse(3, 3, 16, 16)
+        p.setPen(QPen(QColor(BLUE), 3, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(3, 3, 16, 16, -self.angle*16, 110*16)
+
+
+class Elided(QLabel):
+    """One line of text, shortened to the room it has."""
+    def __init__(self, mode=Qt.ElideRight, **options):
+        super().__init__(**options)
+        self.mode = mode
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine,
+                   self.fontMetrics().elidedText(self.text(), self.mode, self.width()))
 
 
 class Banner(QWidget):
@@ -97,17 +166,10 @@ class Banner(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        gradient = QLinearGradient(0, 0, self.width(), self.height())
-        gradient.setColorAt(0, QColor("#354acb"))
-        gradient.setColorAt(1, QColor("#6454de"))
-        p.setBrush(gradient)
+        p.setBrush(QColor(colors["hero"]))
         p.setPen(Qt.NoPen)
         p.drawRoundedRect(self.rect(), 16, 16)
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 20), 1.2))
-        for r in range(116, 221, 15):
-            p.drawEllipse(QRectF(self.width() - 135 - r, self.height()+105-r, 2*r, 2*r))
-        self.art.render(p, QRectF(12, (self.height()-95)/2, 96, 95))
+        self.art.render(p, QRectF(24, (self.height()-100)/2, 104, 100))
 
 
 class CheckColumn(QStyledItemDelegate):
@@ -119,65 +181,93 @@ class CheckColumn(QStyledItemDelegate):
         return super().editorEvent(event, model, option, index)
 
 
+class Number(QStyledItemDelegate):
+    """Shows 1300.5 as 1,300 while the table still sorts by the exact number."""
+    def displayText(self, value, locale):
+        return f"{value:,.0f}" if isinstance(value, (int, float)) else str(value)
+
+
 class SpaceBar(QStyledItemDelegate):
     def paint(self, painter, option, index):
+        option = QStyleOptionViewItem(option)
+        self.initStyleOption(option, index)
+        option.text = ""
+        option.widget.style().drawControl(QStyle.CE_ItemViewItem, option, painter, option.widget)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        bounds = QRectF(option.rect).adjusted(5, 10, -6, -10)
+        room = QRectF(option.rect).adjusted(12, 0, -10, 0)
+        painter.setPen(QColor(colors["ink"]))
+        painter.drawText(room, Qt.AlignRight | Qt.AlignVCenter, index.data())
+        bar = QRectF(room.left(), room.center().y() - 4, room.width() - 58, 8)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#e5eaf7"))
-        painter.drawRoundedRect(bounds, 5, 5)
-        value = index.data(Qt.UserRole) or 0
-        if value:
-            bar = QRectF(bounds)
-            bar.setWidth(bounds.width() * value)
-            painter.setBrush(QColor("#acbcff"))
-            painter.drawRoundedRect(bar, 5, 5)
-        painter.setPen(QColor("#18254b"))
-        painter.drawText(bounds, Qt.AlignCenter, index.data())
+        painter.setBrush(QColor(colors["track"]))
+        painter.drawRoundedRect(bar, 4, 4)
+        if value := index.data(Qt.UserRole):
+            bar.setWidth(max(8, bar.width() * value))
+            painter.setBrush(QColor(BLUE))
+            painter.drawRoundedRect(bar, 4, 4)
         painter.restore()
+
+
+def segments(titles, action):
+    """Buttons side by side, one of which is always chosen."""
+    frame = QFrame(objectName="modes")
+    line = QHBoxLayout(frame)
+    line.setContentsMargins(4, 4, 4, 4)
+    line.setSpacing(2)
+    buttons = []
+    for i, title in enumerate(titles):
+        b = QPushButton(title)
+        b.setCheckable(True)
+        b.setAutoExclusive(True)
+        b.setCursor(Qt.PointingHandCursor)
+        b.clicked.connect(lambda _, chosen=i: action(chosen))
+        line.addWidget(b, 1)
+        buttons.append(b)
+    return frame, buttons
 
 
 def sidebar(window, frame):
     pane = QFrame(objectName="side")
-    pane.setFixedWidth(170)
+    pane.setFixedWidth(228)
     frame.addWidget(pane)
     nav = QVBoxLayout(pane)
-    nav.setContentsMargins(10, 18, 10, 15)
-    nav.setSpacing(5)
+    nav.setContentsMargins(14, 22, 14, 18)
+    nav.setSpacing(4)
     logo = QHBoxLayout()
-    logo.setContentsMargins(7, 0, 0, 0)
-    mark = QLabel()
-    mark.setPixmap(window.windowIcon().pixmap(QSize(28, 28), window.devicePixelRatioF()))
-    logo.addWidget(mark)
+    logo.setContentsMargins(8, 0, 0, 0)
+    logo.setSpacing(10)
+    symbol = QLabel()
+    symbol.setPixmap(window.windowIcon().pixmap(QSize(32, 32), window.devicePixelRatioF()))
+    logo.addWidget(symbol)
     logo.addWidget(QLabel("WinCheck", objectName="logo"), 1)
     nav.addLayout(logo)
-    nav.addSpacing(18)
+    nav.addSpacing(20)
     window.page_name = QLabel(objectName="brand")
     buttons = {}
-    pages = [("빠른 정리", "home"), ("파일 정리", "file"), ("시작 앱", "start"),
-             ("메모리", "ram"), ("드라이브", "drive"), ("Windows 최적화", "tune")]
+    pages = [("한 번에 최적화", "bolt"), ("파일 정리", "file"), ("시작 앱", "start"),
+             ("메모리", "ram"), ("드라이브", "drive"), ("Windows 설정", "tune")]
     for index in (0, 5, 1, 4, 3, 2):
         title, symbol = pages[index]
         if index in (1, 3):
-            nav.addSpacing(9)
-            nav.addWidget(QLabel("  저장 공간" if index == 1 else "  앱 관리", objectName="section"))
+            nav.addSpacing(12)
+            nav.addWidget(QLabel("저장 공간" if index == 1 else "앱 관리", objectName="section"))
         b = QPushButton("  " + title, objectName="nav")
         b.setCheckable(True)
         b.setAccessibleName(title)
         b.setCursor(Qt.PointingHandCursor)
         b.setAutoExclusive(True)
-        b.setIconSize(QSize(19, 19))
+        b.setIconSize(QSize(22, 22))
         if index == 3:
             b.clicked.connect(lambda: window.memory_modes[0].setChecked(True) if window.tabs.currentIndex() != 3 else None)
         b.clicked.connect(lambda _, i=index: window.tabs.setCurrentIndex(i))
         nav.addWidget(b)
         buttons[index] = b
     nav.addStretch()
-    panel = QFrame(objectName="stats")
-    metrics = QVBoxLayout(panel)
-    metrics.setContentsMargins(10, 10, 10, 11)
-    metrics.setSpacing(6)
+    window.stats = QFrame(objectName="stats")
+    metrics = QVBoxLayout(window.stats)
+    metrics.setContentsMargins(14, 12, 14, 13)
+    metrics.setSpacing(7)
     metrics.addWidget(QLabel("PC 상태", objectName="strong"))
     window.cards = []
     for title in ("CPU", "RAM", "그래픽", "C: 여유"):
@@ -188,157 +278,232 @@ def sidebar(window, frame):
         window.cards.append(value)
         metrics.addLayout(row)
     window.disk_label = row.itemAt(0).widget()
-    nav.addWidget(panel)
+    nav.addWidget(window.stats)
+    nav.addSpacing(12)
+    themes = "", "light", "dark"
+    chooser, window.theme_buttons = segments(("자동", "밝게", "어둡게"), lambda i: window.set_theme(themes[i]))
+    chosen = window.settings.value("theme", "")
+    for name, b in zip(themes, window.theme_buttons):
+        b.setAccessibleName("테마 " + b.text())
+        b.setChecked(name == (chosen if chosen in themes else ""))
+    window.theme_buttons[0].setToolTip("Windows의 밝은 모드와 어두운 모드를 따릅니다.")
+    nav.addWidget(QLabel("테마", objectName="section"))
+    nav.addWidget(chooser)
 
     def switch(index):
         buttons[index].setChecked(True)
         window.page_name.setText(pages[index][0])
         for i, b in buttons.items():
-            b.setIcon(icon(pages[i][1], "#3d4dd6" if i == index else "#626e86"))
+            b.setIcon(icon(pages[i][1], BLUE if i == index else GRAY))
 
     window.tabs.currentChanged.connect(switch)
 
 
-def link(label, action):
+def link(label, action, arrow=True):
     b = QPushButton(label, objectName="link")
     b.setCursor(Qt.PointingHandCursor)
     b.clicked.connect(action)
+    if arrow:
+        mark(b, "next", BLUE, 16, -4 if label else 0)
+        b.setLayoutDirection(Qt.RightToLeft)
     return b
 
 
 def home(window):
-    def select_apps(tab):
-        if tab == 3:
-            window.memory_modes[1].setChecked(True)
-        window.tabs.setCurrentIndex(tab)
+    def section(title, lines):
+        panel = QFrame(objectName="panel")
+        panel.setMaximumHeight(62 + 52 * lines)
+        layout.addWidget(panel, 100)
+        rows = QVBoxLayout(panel)
+        rows.setContentsMargins(0, 10, 0, 6)
+        rows.setSpacing(0)
+        header = QHBoxLayout()
+        header.setContentsMargins(20, 0, 14, 6)
+        header.setSpacing(6)
+        header.addStrut(36)
+        heading = QLabel(title, objectName="heading")
+        header.addWidget(heading, 1)
+        rows.addLayout(header)
+        return rows, header, heading
+
+    def add_row(rows, title, text):
+        frame = QFrame(objectName="row")
+        frame.setMinimumHeight(40)
+        line = QHBoxLayout(frame)
+        line.setContentsMargins(20, 0, 14, 0)
+        line.setSpacing(12)
+        rows.addWidget(frame, 1)
+        check = QCheckBox(title)
+        check.setFixedWidth(160)
+        check.setCursor(Qt.PointingHandCursor)
+        line.addWidget(check)
+        note = Elided(objectName="muted")
+        note.setText(text)
+        line.addWidget(note, 1)
+        return line, check, note
 
     page = QWidget()
-    window.tabs.addWidget(page)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setWidget(page)
+    window.tabs.addWidget(area)
     layout = QVBoxLayout(page)
     layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(12)
+    layout.setSpacing(16)
     hero = Banner()
+    hero.setMinimumHeight(136)
+    hero.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)     # as tall as its text needs in a narrow window
+    layout.addWidget(hero)
     row = QHBoxLayout(hero)
-    row.setContentsMargins(114, 15, 19, 15)
+    row.setContentsMargins(148, 12, 26, 12)
+    row.setSpacing(20)
     intro = QVBoxLayout()
-    intro.setSpacing(4)
+    intro.setSpacing(3)
     row.addLayout(intro, 1)
     window.caption = QLabel("검사 중", objectName="caption")
     window.amount = QLabel("검사 중", objectName="amount")
     window.note = QLabel(objectName="note")
     window.note.setWordWrap(True)
     window.note.setTextFormat(Qt.PlainText)
+    intro.addStretch()
     for widget in (window.caption, window.amount, window.note):
         intro.addWidget(widget)
+    intro.addStretch()
     window.run_button = QPushButton("검사 중…", objectName="run")
-    window.run_button.setCursor(Qt.PointingHandCursor)
     window.run_button.clicked.connect(window.optimize)
     window.run_button.setEnabled(False)
-    row.addWidget(window.run_button)
-    hero.setMinimumHeight(122)
-    layout.addWidget(hero)
-    for index in range(2):
-        panel = QFrame(objectName="panel")
-        options = QVBoxLayout(panel)
-        options.setContentsMargins(16, 10, 16, 10)
-        options.setSpacing(1)
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        heading = QLabel("앱과 Windows" if index else "파일 정리", objectName="heading")
-        header.addWidget(heading)
-        if index:
-            header.addStretch()
-            header.addWidget(QLabel("선택한 것만 적용합니다", objectName="small"))
-        else:
-            window.heading = heading
-            header.addStretch()
-            window.admin_link = link("시스템 파일도 찾기", window.reopen_as_admin)
-            window.admin_link.setIcon(icon("shield", "#394fcb"))
-            window.admin_link.setToolTip("Windows 임시 폴더와 오류 덤프까지 찾으려면 관리자 권한이 필요합니다.")
-            header.addWidget(window.admin_link)
-            header.addWidget(link("전체 파일 보기  ›", lambda: window.view_group("")))
-        options.addLayout(header)
-        options.addSpacing(4)
-        if not index:
-            window.groups = {}
-            window.views = {}
-            for kind, title, description in [("temp", "임시 파일", "7일 넘게 바뀌지 않은 파일과 폴더"),
-                                             ("cache", "브라우저 캐시", "브라우저를 닫은 뒤에 지울 수 있습니다"),
-                                             ("report", "오류 기록", "앱이나 Windows가 멈췄을 때 남은 파일")]:
-                line = QHBoxLayout()
-                check = QCheckBox(title)
-                check.setFixedWidth(120)
-                check.setCursor(Qt.PointingHandCursor)
-                check.clicked.connect(lambda checked, key=kind: window.select_group(key, checked))
-                line.addWidget(check)
-                line.addWidget(QLabel(description, objectName="muted"), 1)
-                detail = QLabel("검사 중", objectName="small")
-                line.addWidget(detail)
-                view = link("", lambda _, key=kind: window.view_group(key))
-                view.setIcon(icon("next"))
-                view.setAccessibleName(title + " 목록 보기")
-                view.setToolTip(title + " 목록 보기")
-                view.setFixedSize(30, 30)
-                line.addWidget(view)
-                options.addLayout(line, 1)
-                window.groups[kind] = check, detail
-                window.views[kind] = view
-        else:
-            window.action_links = {}
-            for attr, label, tab in [("trim", "RAM 줄이기", 3), ("close_choice", "앱 닫기", 3),
-                                     ("startup_choice", "자동 실행 끄기", 2)]:
-                line = QHBoxLayout()
-                check = QCheckBox(label)
-                check.setFixedWidth(120)
-                check.setCursor(Qt.PointingHandCursor)
-                check.clicked.connect(lambda checked, key=attr: window.toggle_action(key, checked))
-                setattr(window, attr, check)
-                line.addWidget(check)
-                check.hide()
-                setup = link(" " + label, lambda _, i=tab: select_apps(i))
-                setup.setObjectName("setup")
-                setup.setFixedWidth(120)
-                setup.setIcon(icon({"trim":"ram", "close_choice":"close", "startup_choice":"start"}[attr], "#5165d8"))
-                line.addWidget(setup)
-                window.action_links[attr] = setup
-                summary = QLabel("대상 확인 중", objectName="muted")
-                summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-                summary.setTextFormat(Qt.PlainText)
-                line.addWidget(summary, 1)
-                choose = link("앱 선택  ›", lambda _, i=tab: select_apps(i))
-                choose.setAccessibleName(label + " 대상 앱 선택")
-                line.addWidget(choose)
-                options.addLayout(line, 1)
-                if tab == 2:
-                    window.start_list = summary
-                elif attr == "trim":
-                    window.trim_note = summary
-                else:
-                    window.close_list = summary
-            line = QHBoxLayout()
-            setup = link(" Windows 설정", lambda: window.tabs.setCurrentIndex(5))
-            setup.setObjectName("setup")
-            setup.setFixedWidth(120)
-            setup.setIcon(icon("tune", "#5165d8"))
-            line.addWidget(setup)
-            window.tune_summary = QLabel("확인 중", objectName="muted")
-            window.tune_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            line.addWidget(window.tune_summary, 1)
-            line.addWidget(link("설정 보기  ›", lambda: window.tabs.setCurrentIndex(5)))
-            options.addLayout(line, 1)
-        layout.addWidget(panel, 1)
+    window.undo_button = QPushButton("되돌리기", objectName="undo")
+    window.undo_button.setToolTip("방금 바꾼 Windows 설정과 시작 앱을 원래대로 돌립니다. 지운 파일은 돌아오지 않습니다.")
+    window.undo_button.clicked.connect(window.take_back)
+    window.undo_button.hide()
+    for press in (window.run_button, window.undo_button):
+        press.setCursor(Qt.PointingHandCursor)
+        row.addWidget(press)
+
+    rows, header, window.heading = section("파일 정리", 3)
+    window.admin_link = link("시스템 파일도 찾기", window.reopen_as_admin, False)
+    mark(window.admin_link, "shield", BLUE, 20, 4)
+    window.admin_link.setToolTip("Windows 임시 폴더와 오류 덤프까지 찾으려면 관리자 권한이 필요합니다.")
+    header.addWidget(window.admin_link)
+    header.addWidget(link("전체 파일 보기", lambda: window.view_group("")))
+    window.groups = {}
+    window.views = {}
+    for kind, title, description in [("temp", "임시 파일", "7일 넘게 바뀌지 않은 파일과 폴더"),
+                                     ("cache", "브라우저 캐시", "브라우저를 닫은 뒤에 지울 수 있습니다"),
+                                     ("report", "오류 기록", "앱이나 Windows가 멈췄을 때 남은 파일")]:
+        line, check, _ = add_row(rows, title, description)
+        check.clicked.connect(lambda checked, key=kind: window.select_group(key, checked))
+        detail = QLabel("검사 중")
+        line.addWidget(detail)
+        view = link("", lambda _, key=kind: window.view_group(key))
+        view.setAccessibleName(title + " 목록 보기")
+        view.setToolTip(title + " 목록 보기")
+        line.addWidget(view)
+        window.groups[kind] = check, detail
+        window.views[kind] = view
+
+    rows, header, _ = section("앱과 Windows", 4)
+    window.alert_link = link("", lambda: window.tabs.setCurrentIndex(5))
+    window.alert_link.hide()
+    header.addWidget(window.alert_link)
+    window.tasks = {}
+    for key, title in [("setting", "Windows 설정"), ("start", "시작 앱 끄기"), ("trim", "RAM 줄이기"), ("close", "앱 닫기")]:
+        line, check, note = add_row(rows, title, "확인 중")
+        check.clicked.connect(lambda checked, group=key: window.choose(group, checked))
+        pick = link("", lambda _, group=key: window.pick(group), False)
+        pick.setLayoutDirection(Qt.RightToLeft)
+        pick.setAccessibleName(title + " 항목 고르기")
+        line.addWidget(pick)
+        window.tasks[key] = check, note, pick
+    layout.addStretch(1)
 
 
-def setting_row(title, note, state, action, callback, badge="", alert=False):
+class Choice(QWidget):
+    """A check box with a line that explains it and can be pressed as well."""
+    def __init__(self, title, note, ticked, action):
+        super().__init__()
+        lines = QVBoxLayout(self)
+        lines.setContentsMargins(12, 5, 18, 7)
+        lines.setSpacing(0)
+        self.check = QCheckBox(title)
+        self.check.setChecked(ticked)
+        self.check.toggled.connect(action)
+        lines.addWidget(self.check)
+        if note:
+            lines.addWidget(QLabel(note, objectName="hint"))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusProxy(self.check)
+
+    def mousePressEvent(self, event):
+        event.accept()      # otherwise the menu takes it and closes
+
+    def mouseReleaseEvent(self, event):
+        if self.rect().contains(event.position().toPoint()):
+            self.check.click()
+
+
+def picker(parent, options, more, action):
+    """A menu with check boxes that stays open while they are changed. Options are (title, note, ticked, action)."""
+    menu = QMenu(parent, objectName="pick")
+    menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground)
+    menu.setAttribute(Qt.WA_DeleteOnClose)
+    for option in options:
+        entry = QWidgetAction(menu)
+        entry.setDefaultWidget(Choice(*option))
+        menu.addAction(entry)
+    menu.addSeparator()
+    menu.addAction(more, action)
+    return menu
+
+
+class Switch(QCheckBox):
+    def __init__(self, on, name, action):
+        super().__init__()
+        self.setChecked(on)
+        self.setAccessibleName(name)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setFixedSize(48, 28)
+        self.clicked.connect(action)
+
+    def hitButton(self, place):
+        return self.rect().contains(place)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on, usable = self.isChecked(), self.isEnabled()
+        body = QRectF(3, 3, 42, 22)
+        p.setPen(QPen(QColor(colors["accent"]), 1.5) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(colors["edge" if not usable else "primary" if on else "faint"]))
+        p.drawRoundedRect(body, 11, 11)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("white" if usable else colors["panel"]))
+        p.drawEllipse(QRectF(body.right() - 19 if on else body.left() + 3, body.top() + 3, 16, 16))
+
+
+def boxed(widget):
+    """For a cell of a table, which would stretch it."""
+    cell = QWidget()
+    line = QHBoxLayout(cell)
+    line.setContentsMargins(10, 0, 10, 0)
+    line.addWidget(widget)
+    line.addStretch()
+    return cell
+
+
+def setting_row(title, note, control=None, badge="", alert=False):
     row = QFrame(objectName="setting")
     line = QHBoxLayout(row)
-    line.setContentsMargins(14, 8, 12, 9)
-    line.setSpacing(12)
+    line.setContentsMargins(20, 13, 20, 14)
+    line.setSpacing(18)
     text = QVBoxLayout()
-    text.setSpacing(3)
+    text.setSpacing(4)
     line.addLayout(text, 1)
     head = QHBoxLayout()
-    head.setSpacing(7)
+    head.setSpacing(9)
     head.addWidget(QLabel(title, objectName="strong"))
     if badge:
         head.addWidget(QLabel(badge, objectName="alert" if alert else "badge"))
@@ -347,86 +512,180 @@ def setting_row(title, note, state, action, callback, badge="", alert=False):
     hint = QLabel(note, objectName="small")
     hint.setWordWrap(True)
     text.addWidget(hint)
-    if state:
-        line.addWidget(QLabel(state, objectName="value"))
-    if action:
-        press = QPushButton(action)
-        press.setCursor(Qt.PointingHandCursor)
-        press.setFixedWidth(104)
-        press.setAccessibleName(f"{title} {action}")
-        press.clicked.connect(callback)
-        line.addWidget(press)
-    else:
-        line.addSpacing(116)
+    if control:
+        line.addWidget(control)
     return row
 
 
+# Parts that several pages use
+
+def size(n):
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if n < 1024 or unit == "TB":
+            return f"{n:,.1f} {unit}"
+        n /= 1024
+
+
+def date(ns):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(ns / 1e9))
+    except (OSError, ValueError, OverflowError):
+        return "날짜 미상"
+
+
+def button(layout, title, slot, primary=False):
+    b = QPushButton(title)
+    if primary:
+        b.setObjectName("primary")
+    b.clicked.connect(slot)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFocusPolicy(Qt.TabFocus)
+    layout.addWidget(b)
+    return b
+
+
+def align(column, numbers):
+    return (Qt.AlignRight if column in numbers else Qt.AlignLeft) | Qt.AlignVCenter
+
+
+def table(layout, labels, stretch, numbers=()):
+    t = QTableWidget(0, len(labels))
+    t.numbers = numbers         # columns whose digits line up on the right
+    t.setWordWrap(False)
+    t.setHorizontalHeaderLabels(labels)
+    for i in range(len(labels)):
+        t.horizontalHeaderItem(i).setTextAlignment(align(i, numbers))
+    t.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.Stretch)
+    t.horizontalHeader().setHighlightSections(False)
+    t.verticalHeader().hide()
+    t.verticalHeader().setDefaultSectionSize(46)
+    t.setIconSize(QSize(20, 20))
+    t.setTextElideMode(Qt.ElideMiddle)
+    t.setEditTriggers(QTableWidget.NoEditTriggers)
+    t.setSelectionBehavior(QTableWidget.SelectRows)
+    t.setShowGrid(False)
+    layout.addWidget(t, 1)
+    return t
+
+
+def fill(t, rows, check=False):
+    t.setRowCount(0)
+    t.setRowCount(len(rows))
+    for i, row in enumerate(rows):
+        for j, value in enumerate(row):
+            item = QTableWidgetItem()
+            item.setData(Qt.DisplayRole, value)
+            item.setToolTip(str(value))
+            item.setTextAlignment(align(j, t.numbers))
+            if check and j == 0:
+                item.setCheckState(Qt.Unchecked)
+            t.setItem(i, j, item)
+
+
 STYLE = """
-QWidget {font:13px 'Malgun Gothic';color:#1c2840}
-QWidget#window {background:#f5f7fc}
+QWidget {font-size:15px;color:@ink}
+QWidget#window {background:@bg}
+QDialog {background:@panel}
 QLabel {background:transparent}
-QLabel#brand {font-size:21px;font-weight:bold;letter-spacing:-1px}
-QLabel#small,QLabel#section {font-size:12px;color:#5c6881}
-QLabel#value {font:bold 12px 'Segoe UI'}
-QLabel#muted {color:#53607a}
-QLabel#strong {font-size:13px;font-weight:bold}
-QLabel#heading {font-size:15px;font-weight:bold}
-QLabel#logo {font:bold 19px 'Segoe UI';letter-spacing:-0.5px;color:#18223b}
-QFrame#side {background:#fff;border-right:1px solid #e3e7f0}
-QFrame#stats {background:#f3f6fb;border-radius:11px}
-QFrame#panel {background:white;border:1px solid #e1e6f0;border-radius:14px}
-QFrame#setting {background:transparent;border:none;border-bottom:1px solid #eff1f6}
-QScrollArea {background:white;border:1px solid #e1e6f0;border-radius:10px}
-QWidget#settings {background:white}
-QLabel#badge {background:#e7ecff;color:#3a4fcb;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:bold}
-QLabel#alert {background:#fdebee;color:#b9314c;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:bold}
-QFrame#modes {background:#e7ebf6;border-radius:10px}
-QFrame#modes QPushButton {background:transparent;border:1px solid transparent;color:#4f5d79;padding:6px 11px}
-QFrame#modes QPushButton:hover {background:#f2f5ff}
-QFrame#modes QPushButton:checked {background:white;color:#374cc9;border-color:#dce1f7}
-QFrame#modes QPushButton:focus {border-color:#7486f2}
-QLabel#guide {background:#eaf0ff;color:#34456e;border-radius:10px;padding:10px 12px}
-QTableWidget QPushButton,QTableWidget QPushButton#primary {font-size:12px;padding:6px 7px;border-radius:7px}
-QLabel#caption {color:#eef1ff;font-size:13px;font-weight:bold}
-QLabel#amount {color:white;font:bold 25px 'Segoe UI','Malgun Gothic'}
-QLabel#note {color:#f2f5ff;font-size:12px}
-QPushButton,QComboBox,QLineEdit {background:white;border:1px solid #d7ddea;border-radius:8px;padding:7px 10px;font-weight:bold}
-QComboBox#mode {margin:3px;border-radius:6px;padding:3px 4px;color:#3349c3;font-size:12px}
-QProgressBar#capacity {margin:0;border-radius:4px}
-QProgressBar#capacity::chunk {background:#5463de;border-radius:4px}
-QPushButton:hover,QComboBox:hover {background:#f0f3ff;border-color:#aab4e9}
-QPushButton:pressed {background:#dee5ff}
-QPushButton#primary {background:#4154dc;color:white;border:1px solid #4154dc;padding:8px 14px}
-QPushButton#primary:hover {background:#2e40c6}
-QPushButton#nav {background:transparent;text-align:left;border:0;padding:0 3px 0 10px;height:39px;color:#414d67;font-weight:bold}
-QPushButton#nav:hover {background:#f2f5fa}
-QPushButton#nav:checked {background:#eaf0ff;color:#354bd1}
-QPushButton#run {background:white;color:#3748c4;border:0;font-size:14px;padding:12px 19px;border-radius:10px}
-QPushButton#run:hover {background:#e6edff}
-QPushButton#link {color:#394fcb;border:0;padding:6px 5px;background:transparent}
-QPushButton#link:hover {background:#eef2ff}
-QPushButton#setup {background:transparent;text-align:left;border:none;padding:6px 0}
-QPushButton#setup:hover {color:#344acb;background:#f3f6ff}
-QPushButton#setup:focus {border:1px solid #7486f2}
-QLineEdit {font-weight:normal}
-QPushButton#danger {color:#b9314c;background:#fff;border:1px solid #f1c9cf}
-QPushButton#danger:hover {background:#fff1f3}
-QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled {background:#e9edf5;color:#7a8396;border:1px solid #e4e8f0}
-QPushButton#run:disabled {color:#f3f5ff;background:rgba(255,255,255,40);border:1px solid rgba(255,255,255,80)}
-QPushButton#link:disabled {background:transparent;color:#8993a7;border:0}
-QPushButton:focus,QComboBox:focus,QLineEdit:focus,QCheckBox:focus,QPushButton#nav:focus,QPushButton#link:focus,QPushButton#primary:focus {border:1px solid #7486f2}
-QCheckBox {font-weight:bold;spacing:8px;padding:4px 0}
-QCheckBox::indicator,QTableWidget::indicator {width:16px;height:16px}
-QCheckBox:disabled {color:#798297}
-QTableWidget {background:white;border:1px solid #e0e5f0;alternate-background-color:#fafbfe;border-radius:10px;selection-background-color:#e6edff;selection-color:#192665}
-QTableWidget::item {padding:4px;border-bottom:1px solid #eff1f6}
-QHeaderView::section {background:#e9edf6;padding:8px 5px;border:none;font-weight:bold;color:#45516c;font-size:12px}
-QComboBox QAbstractItemView {background:white;color:#202c49;selection-background-color:#e9eeff;selection-color:#243ba9}
-QProgressBar {background:#e6ebf7;border:none;border-radius:4px}
-QScrollBar:vertical {background:transparent;width:11px;margin:2px}
-QScrollBar::handle:vertical {background:#cbd3e4;border-radius:3px;min-height:34px}
-QScrollBar::handle:vertical:hover {background:#a9b5d0}
-QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0}
-QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent}
-QToolTip {background:#152241;color:white;border:none;padding:5px}
+QLabel#brand {font-size:26px;font-weight:bold}
+QLabel#muted {color:@muted}
+QLabel#small {font-size:14px;color:@muted}
+QLabel#section {font-size:13px;font-weight:bold;color:@muted;padding:2px 10px}
+QLabel#value,QLabel#strong {font-weight:bold}
+QLabel#heading {font-size:17px;font-weight:bold}
+QLabel#logo {font-size:21px;font-weight:bold}
+QLabel#badge,QLabel#alert {border-radius:6px;padding:1px 8px;font-size:13px;font-weight:bold;color:@accent;background:@soft}
+QLabel#alert {color:@danger;background:@alert}
+QLabel#guide {background:@quiet;border:1px solid @line;border-radius:12px;padding:12px 18px;color:@muted}
+QLabel#caption {color:white;font-weight:bold}
+QLabel#amount {color:white;font-size:32px;font-weight:bold}
+QLabel#note {color:white}
+QFrame#side {background:@side;border:0;border-right:1px solid @line}
+QFrame#stats {background:@quiet;border-radius:12px}
+QFrame#panel {background:@panel;border:1px solid @line;border-radius:14px}
+QFrame#row {border:0;border-top:1px solid @line}
+QFrame#setting {border:0;border-bottom:1px solid @line}
+QLabel#qt_msgbox_label {min-width:340px;padding:8px 14px 4px 6px}
+QLabel#qt_msgbox_informativelabel {min-width:340px;padding:0 14px 10px 6px;color:@muted}
+QLabel#qt_msgboxex_icon_label {padding:10px 4px 0 10px}
+QDialogButtonBox QPushButton {min-width:76px}
+QScrollArea,QScrollArea > QWidget > QWidget {background:transparent;border:0}
+QScrollArea#list {background:@panel;border:1px solid @line;border-radius:12px}
+QPushButton,QComboBox,QLineEdit {background:@field;border:1px solid @edge;border-radius:9px;padding:9px 16px}
+QPushButton:hover,QComboBox:hover {background:@quiet;border-color:@faint}
+QPushButton:pressed {background:@track}
+QPushButton#primary {background:@primary;color:white;border-color:@primary;font-weight:bold}
+QPushButton#primary:hover {background:@hover;border-color:@hover}
+QPushButton#danger {color:@danger}
+QPushButton#danger:hover {background:@alert;border-color:@danger}
+QPushButton#nav {background:transparent;text-align:left;border:1px solid transparent;border-radius:10px;padding:0 10px;height:42px}
+QPushButton#nav:hover {background:@quiet}
+QPushButton#nav:checked {background:@soft;color:@accent;font-weight:bold}
+QPushButton#run {background:#f1f3ff;color:#3143b8;border:2px solid transparent;border-radius:12px;padding:13px 26px;font-size:17px;font-weight:bold}
+QPushButton#run:hover {background:white}
+QPushButton#link {background:transparent;color:@accent;border-color:transparent;padding:6px 8px}
+QPushButton#link:hover {background:@soft}
+QPushButton#crumb {background:transparent;color:@accent;border-color:transparent;padding:6px 7px}
+QPushButton#crumb:hover {background:@soft}
+QPushButton#undo {background:transparent;color:white;border:2px solid #b4bdf0;border-radius:12px;padding:13px 26px;font-size:17px;font-weight:bold}
+QPushButton#undo:hover {background:rgba(255,255,255,30)}
+QPushButton#tile {background:@panel;border:1px solid @line;border-radius:12px;padding:0}
+QPushButton#tile:hover {border-color:@faint}
+QPushButton#tile:checked {background:@soft;border-color:@accent}
+QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled {background:@track;color:@faint;border-color:transparent}
+QPushButton#link:disabled {background:transparent;color:@faint}
+QPushButton#tile:disabled {background:@panel;border-color:@line}
+QPushButton#tile:checked:disabled {background:@soft;border-color:@accent}
+QPushButton#run:disabled {background:rgba(255,255,255,38);color:white}
+QFrame#modes {background:@track;border-radius:11px}
+QFrame#modes QPushButton {background:transparent;border-color:transparent;border-radius:8px;color:@muted;padding:7px 4px}
+QFrame#modes QPushButton:hover {color:@ink}
+QFrame#modes QPushButton:checked {background:@field;border-color:@edge;color:@accent;font-weight:bold}
+QTableWidget QPushButton {border-radius:8px;padding:6px 10px;font-size:14px}
+QTableWidget QPushButton#primary {background:@soft;color:@accent;border-color:@soft}
+QTableWidget QPushButton#primary:hover {background:@primary;color:white}
+QTableWidget QPushButton#primary:disabled {background:transparent;color:@faint;border-color:@line}
+QPushButton:focus,QPushButton#nav:focus,QPushButton#link:focus,QPushButton#crumb:focus,QPushButton#tile:focus,QPushButton#primary:focus,QPushButton#danger:focus,QFrame#modes QPushButton:focus,QComboBox:focus,QLineEdit:focus {border-color:@accent}
+QPushButton#run:focus,QPushButton#undo:focus {border-color:white}
+QLineEdit {padding-left:8px}
+QComboBox::drop-down {border:0;width:34px}
+QComboBox::down-arrow {image:url(art:down.svg);width:14px;height:14px}
+QComboBox QAbstractItemView {background:@panel;border:1px solid @edge;outline:0;selection-background-color:@soft;selection-color:@ink}
+QCheckBox {font-weight:bold;spacing:10px;padding:5px 0}
+QCheckBox:hover {color:@accent}
+QCheckBox:focus {color:@accent}
+QCheckBox:disabled {color:@faint}
+QCheckBox::indicator,QTableWidget::indicator {width:18px;height:18px;border:1px solid @faint;border-radius:5px;background:@field}
+QCheckBox::indicator:checked,QTableWidget::indicator:checked {background:@primary;border-color:@primary;image:url(art:check.svg)}
+QCheckBox::indicator:indeterminate {background:@primary;border-color:@primary;image:url(art:dash.svg)}
+QCheckBox::indicator:unchecked:disabled {background:@track;border-color:@edge}
+QTableWidget::indicator:checked:disabled {background:@faint;border-color:@faint}
+QMenu {background:@panel;border:1px solid @edge;padding:6px}
+QMenu#pick {border-radius:12px}
+QMenu::item {padding:8px 18px;border-radius:8px}
+QMenu#pick::item {color:@accent}
+QMenu::item:selected {background:@soft}
+QMenu::separator {height:1px;background:@line;margin:6px 8px}
+QMenu QLabel#hint {font-size:13px;color:@muted;padding-left:28px}
+QTableWidget {background:@panel;border:1px solid @line;border-radius:12px;padding:1px;outline:0;selection-background-color:@soft;selection-color:@ink}
+QTableWidget::item {padding:0 10px;border:0;border-bottom:1px solid @line}
+QTableWidget::item:selected {background:@soft;color:@ink}
+QHeaderView {background:transparent;border:0}
+QHeaderView::section {background:transparent;color:@muted;border:0;border-bottom:1px solid @line;padding:12px 12px;font-size:14px;font-weight:bold}
+QHeaderView::down-arrow {image:url(art:down.svg);width:12px;height:12px}
+QHeaderView::up-arrow {image:url(art:up.svg);width:12px;height:12px}
+QTableCornerButton::section {background:transparent;border:0}
+QProgressBar {background:@track;border:0;border-radius:5px}
+QProgressBar::chunk {background:#6a7bf0;border-radius:5px}
+QPushButton#tile QProgressBar,QPushButton#tile QProgressBar::chunk {border-radius:3px}
+QProgressBar[low="true"]::chunk {background:#d9566f}
+QScrollBar:vertical {background:transparent;width:13px;margin:3px}
+QScrollBar:horizontal {background:transparent;height:13px;margin:3px}
+QScrollBar::handle {background:@scroll;border-radius:3px}
+QScrollBar::handle:vertical {min-height:40px}
+QScrollBar::handle:horizontal {min-width:40px}
+QScrollBar::handle:hover {background:@faint}
+QScrollBar::add-line,QScrollBar::sub-line {width:0;height:0}
+QScrollBar::add-page,QScrollBar::sub-page {background:transparent}
+QToolTip {background:@panel;color:@ink;border:1px solid @edge;padding:6px 8px;font-size:14px}
 """
