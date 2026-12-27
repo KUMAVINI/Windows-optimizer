@@ -1,0 +1,10 @@
+source/.tools/
+source/.venv/
+source/build/
+source/dist/
+__pycache__/
+*.py[cod]
+*.a
+source/*.png
+!source/preview.png
+!source/drives.png
