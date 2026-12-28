@@ -16,7 +16,7 @@ class SettingTests(unittest.TestCase):
         switches = {key: [(f"{self.base}\\{path}", *rest) for path, *rest in rows] for key, rows in t.SWITCHES.items()}
         # The real functions change the PC, so these tests use a made-up one.
         for change in (
-                patch.multiple(t, SWITCHES=switches, SAVED=self.base + "\\Original",
+                patch.multiple(t, SWITCHES=switches, SAVED=self.base + "\\Original", MACHINE=t.USER,
                                power_plan=lambda: self.pc["plan"], power_mode=lambda: self.pc["mode"],
                                animations=lambda: self.pc["moving"], hibernation=lambda: self.pc["reserved"],
                                set_power_mode=lambda mode: self.pc.update(mode=mode),
@@ -89,28 +89,38 @@ class ReadingTests(unittest.TestCase):
     def test_reading_this_pc_changes_nothing(self):
         with patch.object(t.reg, "SetValueEx") as write, patch.object(t.reg, "CreateKeyEx") as create, \
                 patch.object(t.reg, "DeleteValue") as delete:
-            self.assertGreaterEqual(len(t.settings()), 6)
+            rows = t.settings()
+            self.assertGreaterEqual(len(rows), 6)
+            self.assertLessEqual({row.key for row in rows if row.admin}, {"hibernation", "widgets"})
             self.assertIsInstance(t.checks(), list)
+            for width, height, rate, best in t.screens():
+                self.assertTrue(width and height and rate <= best, (width, height, rate, best))
             for call in (write, create, delete):
                 call.assert_not_called()
 
     def test_checks_name_every_problem(self):
         disk, day = Fake(free=5, total=100), 86400
         good = dict(spinning=lambda drive: False, exists=lambda path: False, optimizes_drives=lambda: True,
-                    number=lambda *_: 0, values=lambda *_: [("PagingFiles", ["?:\\pagefile.sys"], t.reg.REG_MULTI_SZ)])
+                    number=lambda *_: 0, values=lambda *_: [("PagingFiles", ["?:\\pagefile.sys"], t.reg.REG_MULTI_SZ)],
+                    screens=lambda: [(1920, 1080, 60, 75), (2560, 1440, 120, 144)])
+        slow = {"screens": lambda: [(2560, 1440, 60, 144)] * 2}
         with patch.object(t.psutil, "disk_usage", return_value=Fake(free=50, total=100)), \
+                patch.object(t.psutil, "sensors_battery", return_value=None) as battery, \
                 patch.object(t.psutil, "boot_time", return_value=t.time.time() - 2*day), patch.multiple(t, **good):
             self.assertEqual(t.checks(), [])
             for change, word in [({"spinning": lambda drive: True}, "하드디스크"), ({"exists": lambda path: True}, "다시 시작"),
                                  ({"optimizes_drives": lambda: False}, "자동 최적화"), ({"number": lambda *_: 1}, "TRIM"),
                                  ({"values": lambda *_: [("PagingFiles", [""], t.reg.REG_MULTI_SZ)]}, "가상 메모리"),
-                                 ({"values": lambda *_: []}, "가상 메모리")]:
+                                 ({"values": lambda *_: []}, "가상 메모리"), (slow, "2560 × 1440 모니터가 60 Hz")]:
                 with patch.multiple(t, **change):
                     self.assertEqual([word in title for title, _, _ in t.checks()], [True], word)
             with patch.object(t.psutil, "disk_usage", return_value=disk):
                 self.assertEqual([target for _, _, target in t.checks()], ["drives"])
             with patch.object(t.psutil, "boot_time", return_value=t.time.time() - 20*day):
                 self.assertIn("20일", t.checks()[0][0])
+            battery.return_value = Fake(percent=50)     # a laptop does this on purpose
+            with patch.multiple(t, **slow):
+                self.assertEqual(t.checks(), [])
 
     def test_schedule(self):
         task = "<Task><Triggers><Enabled>false</Enabled></Triggers><Settings><Enabled>%s</Enabled></Settings></Task>"

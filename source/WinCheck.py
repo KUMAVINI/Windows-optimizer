@@ -784,7 +784,7 @@ class Dashboard(QWidget):
         self.untune.setVisible(any(row.tuned and not row.fixed for row in self.tunings))
         self.advice.setText(
             (f"<b>점검 결과</b>　확인이 필요한 점이 {found}개 있습니다. 목록 맨 위를 보세요.<br>" if found else
-             "<b>점검 결과</b>　여유 공간, 재시작, TRIM, 자동 최적화, 가상 메모리에서 문제를 찾지 못했습니다.<br>")
+             "<b>점검 결과</b>　여유 공간, 재시작, TRIM, 자동 최적화, 가상 메모리, 모니터 주사율에서 문제를 찾지 못했습니다.<br>")
             + "스위치를 켜면 바로 적용되고, 끄면 바꾸기 전 값으로 돌아갑니다.")
 
     def open_tool(self, target):
@@ -832,7 +832,7 @@ class Dashboard(QWidget):
         if not m.can_elevate():
             return self.error("관리자 계정으로 Windows에 로그인한 뒤 사용할 수 있습니다.")
         if QMessageBox.question(self, "관리자 권한으로 다시 열기",
-                "Windows 임시 폴더와 오류 덤프, 모든 사용자에게 적용되는 시작 앱, 최대 절전 모드는 관리자 권한이 필요합니다.\n\n"
+                "Windows 임시 폴더와 오류 덤프, 모든 사용자에게 적용되는 시작 앱, 최대 절전 모드, 위젯은 관리자 권한이 필요합니다.\n\n"
                 "WinCheck를 관리자 권한으로 다시 열까요?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
             return
         # The new process must unpack its own files instead of using those of this one.

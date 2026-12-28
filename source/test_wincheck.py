@@ -272,6 +272,32 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(m.clean(rows), (1, 1))
             self.assertEqual(os.listdir(root), ["Bookmarks"])
 
+    def test_caches_of_an_earlier_graphics_driver(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(m, "LOCAL", Path(folder)/"Local"):
+            caches = m.LOCAL/"NVIDIA"/"DXCache", Path(folder)/"LocalLow"/"NVIDIA"/"PerDriverVersion"/"DXCache"
+            for cache in caches:
+                (cache/"old").mkdir(parents=True)
+                (cache/"old"/"data").write_bytes(b"12")
+            (caches[0]/"used.nvph").write_bytes(b"1")
+            time.sleep(.05)
+            now = time.time_ns()        # when the driver was released
+            time.sleep(.05)
+            (caches[0]/"used.nvph").write_bytes(b"123")
+            (caches[0]/"new.nvph").write_bytes(b"123")
+            drivers = {"0000": ("NVIDIA", now), "0001": ("NVIDIA", now + 10**12), "0002": ("Virtual screen", 0), "0003": ("Intel", None)}
+
+            def values(_, key):
+                maker, date = drivers[key[-4:]]
+                return [("ProviderName", maker, 1)] + ([] if date is None else [
+                    ("DriverDateData", (date // 100 + 116444736000000000).to_bytes(8, "little"), 3)])
+
+            with patch.object(m, "subkeys", return_value=[*drivers, "Properties"]), later(), \
+                    patch.object(m, "values", side_effect=values), patch.object(m, "places", m.old_shaders):
+                rows, skipped = m.scan()
+                self.assertEqual(({path for _, path, _ in rows}, skipped), ({cache/"old" for cache in caches}, 0))
+                self.assertEqual(m.clean(rows), (2, 4))
+            self.assertEqual((sorted(os.listdir(caches[0])), os.listdir(caches[1])), (["new.nvph", "used.nvph"], []))
+
     def test_locked_replaced_and_linked(self):
         with tempfile.TemporaryDirectory() as folder, only(Path(folder)) as places, later():
             root = Path(folder)

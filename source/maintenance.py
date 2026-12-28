@@ -21,6 +21,10 @@ ADMIN = bool(ct.windll.shell32.IsUserAnAdmin())
 WEEK = 7 * 86400
 BROWSERS = {"Chrome": "Google/Chrome", "Edge": "Microsoft/Edge", "웨일": "Naver/Naver Whale",
             "Brave": "BraveSoftware/Brave-Browser"}
+# Compiled for one version of the graphics driver. The next version makes its own and leaves these behind.
+SHADERS = {"NVIDIA": "NVIDIA/DXCache NVIDIA/GLCache NVIDIA/PerDriverVersion/DXCache",
+           "Advanced Micro Devices": "AMD/DxCache AMD/DxcCache AMD/GLCache AMD/VkCache",
+           "Intel": "Intel/ShaderCache"}
 # A file opened from a mail or a ZIP is edited in the temp folder. It may be the only copy.
 DOCUMENTS = set(".doc .docx .rtf .xls .xlsx .xlsm .ppt .pptx .hwp .hwpx .pdf .odt .ods .odp .psd .ai".split())
 
@@ -32,6 +36,7 @@ STORE = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVers
 FOLDERS = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
 START_MENU = r"Microsoft\Windows\Start Menu\Programs\Startup"
 BACKUP = r"Software\WinCheck\PausedStartup"
+ADAPTERS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 
 def can_elevate():
@@ -174,12 +179,28 @@ class Place(NamedTuple):
     root: Path          # only what lies directly in this folder is offered
     names: tuple = ()   # and only these names, if there are any
     age: int = WEEK
+    before: float = float("inf")    # only what has not changed since then, in the units of st_mtime_ns
+
+
+def old_shaders():
+    """Shader caches from before the current graphics driver was released, so that it cannot have made them."""
+    released = {}
+    for adapter in subkeys(MACHINE, ADAPTERS):
+        if adapter.isdigit():
+            driver = {name: data for name, data, _ in values(MACHINE, ADAPTERS + "\\" + adapter)}
+            maker = next((name for name in SHADERS if driver.get("ProviderName", "").startswith(name)), None)
+            if maker and driver.get("DriverDateData"):
+                since = (int.from_bytes(driver["DriverDateData"], "little") - 116444736000000000) * 100
+                released[maker] = min(since, released.get(maker, since))
+    return [Place("temp", "이전 그래픽 드라이버의 캐시", base / folder, before=since)
+            for maker, since in released.items() for folder in SHADERS[maker].split()
+            for base in (LOCAL, LOCAL.with_name("LocalLow"))]
 
 
 def places():
     reports = "Microsoft/Windows/WER/ReportArchive", "Microsoft/Windows/WER/ReportQueue"
     found = [Place("temp", "사용자 임시 폴더", TEMP), Place("report", "앱 오류 덤프", LOCAL / "CrashDumps")]
-    found += [Place("report", "앱 오류 보고서", LOCAL / name) for name in reports]
+    found += [Place("report", "앱 오류 보고서", LOCAL / name) for name in reports] + old_shaders()
     for name, folder in BROWSERS.items():
         for profile in sorted((LOCAL / folder / "User Data").glob("*/Preferences")):
             found.append(Place("cache", f"{name} · {profile.parent.name}", profile.parent,
@@ -218,7 +239,7 @@ def fingerprint(info):
 def candidate(path, place):
     """What identifies a file, or a whole folder, in which nothing has changed for long enough."""
     keep = DOCUMENTS if place.kind == "temp" else ()
-    limit = (time.time() - place.age) * 1e9 if place.age else float("inf")
+    limit = min((time.time() - place.age) * 1e9 if place.age else float("inf"), place.before)
     info = path.lstat()
     newest = max(info.st_mtime_ns, info.st_birthtime_ns)
     if linked(info) or newest >= limit or path.suffix.lower() in keep:
