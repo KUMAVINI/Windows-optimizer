@@ -2,10 +2,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from subprocess import list2cmdline
 from threading import Event
 from unittest.mock import patch, Mock
 import WinCheck as w
 import drive
+import programs
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtTest import QTest
 
 TEMP = w.m.Place("temp", "임시 폴더", Path("C:/"))
@@ -45,6 +48,10 @@ class WindowTest(unittest.TestCase):
         self.addCleanup(self.app.processEvents)
         self.addCleanup(win.close)
         return win
+
+    def press(self, widget, key):
+        """Shortcuts only work in the active window, which a test does not have."""
+        next(shortcut for shortcut in widget.findChildren(QShortcut) if shortcut.key() == QKeySequence(key)).activated.emit()
 
     def wait(self, win):
         self.assertTrue(win.worker.wait(5000))
@@ -150,6 +157,10 @@ class DashboardTests(WindowTest):
         QTest.mouseClick(win.files.viewport(), w.Qt.LeftButton, pos=cell.center())
         self.assertEqual(win.visible_checked(), [])
         self.assertEqual(len(win.checked(win.files, win.rows)), 1)
+        QTest.mouseClick(win.files.viewport(), w.Qt.LeftButton, pos=win.files.visualItemRect(win.files.item(1, 2)).center())
+        self.assertEqual(len(win.visible_checked()), 1)
+        QTest.keyClick(win.files, w.Qt.Key_Space)
+        self.assertEqual(win.visible_checked(), [])
         win.view_group("")
         self.assertEqual(len(win.visible_files), 2)
         win.tabs.setCurrentIndex(0)
@@ -158,6 +169,86 @@ class DashboardTests(WindowTest):
         win.groups["temp"][0].click()
         self.assertFalse(win.run_button.isEnabled())
         self.assertIn("temp", self.window().disabled_groups)        # remembered
+
+    def test_files_are_sorted_and_the_result_is_shown_below(self):
+        win = self.window()
+        win.display_files(([(TEMP, Path(f"C:/{name}"), (size, day, 0, 0, 0)) for name, size, day in
+                            (("b", 30, 1), ("a", 10, 3), ("c", 20, 2))], 0))
+        win.tabs.setCurrentIndex(1)
+        win.files.item(1, 0).setCheckState(w.Qt.Unchecked)              # c
+        header = win.files.horizontalHeader()
+        for column, expected in ((None, "bca"), (0, "abc"), (2, "bca"), (2, "acb"), (1, "bca")):
+            if column is not None:
+                QTest.mouseClick(header.viewport(), w.Qt.LeftButton,
+                                 pos=w.QPoint(win.files.columnViewportPosition(column) + 20, 20))
+            self.assertEqual("".join(win.files.item(i, 0).text() for i in range(3)), expected)
+            self.assertEqual({row[1].name for row in win.visible_checked()}, {"a", "b"})
+        with patch.object(w.QMessageBox, "warning", return_value=w.QMessageBox.Yes), \
+                patch.object(w.m, "clean", return_value=(1, 30)) as clean:
+            self.press(win.tabs.widget(1), w.Qt.Key_Delete)
+            self.wait(win)
+            self.assertEqual({row[1].name for row in clean.call_args.args[0]}, {"a", "b"})
+        self.assertIn("1개 삭제  ·  30.0 B 확보", win.outcome.text())
+        self.assertIn("1개는 남김", win.outcome.text())
+
+    def test_first_page_shows_every_amount_and_reacts_everywhere(self):
+        browser = process(7, "msedge")
+        cache = w.m.Place("cache", "Edge · Default", Path("C:/"))
+        with patch.object(w, "window_map", return_value={}):
+            win = self.window()
+            win.metrics((1, w.psutil.virtual_memory(), {}, {}, [("msedge.exe", 7, 0, 90)], {7: browser}))
+            win.display_files(([(cache, Path("C:/Cache"), (2048, 0, 0, 0, 0, 3))], 0))
+            check, note, view = win.groups["cache"]
+            self.assertEqual((check.isChecked(), view.text()), (False, "1개  ·  2.0 KB"))
+            self.assertIn("Edge 실행 중", note.text())
+            QTest.mouseClick(note, w.Qt.LeftButton)
+            self.assertEqual((check.isChecked(), win.amount.text()), (True, "2.0 KB"))
+            browser.is_running.return_value = False
+            win.check_windows()
+            self.assertNotIn("Edge", note.text())
+            check = win.tasks["trim"][0]        # nothing to tick, so that a click shows where to find something
+            place = check.mapTo(win, check.rect().center())
+            under = win.childAt(place)
+            QTest.mouseClick(under, w.Qt.LeftButton, pos=under.mapFrom(win, place))
+            self.assertEqual(win.tabs.currentIndex(), 3)
+
+    def test_place_of_a_row_can_be_opened(self):
+        win = self.window()
+        win.display_files(([(TEMP, Path("C:/my files, new/b.tmp"), (10, 0, 0, 0, 0))], 0))
+        win.tabs.setCurrentIndex(1)
+        self.assertIsNone(w.dashboard.place_menu(win.files, w.QPoint(5, 400)))
+        with patch.object(w.dashboard, "subprocess") as start, patch.object(w.dashboard.QMenu, "popup"):
+            show, copy = w.dashboard.place_menu(win.files, win.files.visualItemRect(win.files.item(0, 2)).center()).actions()
+            show.trigger()
+            self.assertTrue(start.Popen.call_args.args[0].endswith('explorer.exe" /select,"C:\\my files, new\\b.tmp"'))
+            before = self.app.clipboard().text()
+            copy.trigger()
+            self.assertEqual(self.app.clipboard().text(), "C:\\my files, new\\b.tmp")
+            self.app.clipboard().setText(before)
+
+    def test_window_keeps_its_size_and_f5_checks_again(self):
+        win = self.window()
+        win.resize(1000, 600)
+        with patch.object(win, "reload") as reload:
+            self.press(win, w.Qt.Key_F5)
+            reload.assert_called_once()
+        win.close()
+        self.assertEqual((self.window().width(), self.window().height()), (1000, 600))
+
+    def test_programs_have_their_own_names_and_symbols(self):
+        ping = str(Path(w.os.environ["SystemRoot"])/"System32"/"PING.EXE")
+        explorer = str(Path(w.os.environ["SystemRoot"])/"explorer.exe")
+        for command, expected in ((list2cmdline(["C:\\My apps\\a.exe", "-x"]), "C:\\My apps\\a.exe"), ("a.exe -x", ""), ("", ""),
+                                  ("C:\\My apps\\a.EXE -x b.exe", "C:\\My apps\\a.EXE"), ("%SystemRoot%\\explorer.exe", explorer)):
+            self.assertEqual(programs.program(command), expected)
+        looks, changed = programs.Programs(), []
+        looks.changed.connect(lambda: changed.append(1))
+        self.assertEqual([looks.look(path) for path in (ping, "C:/no/such app.exe")], [("PING", None), ("such app", None)])
+        looks.look(explorer)
+        self.until(lambda: changed)
+        self.assertGreater(len(looks.name(ping)), 4)
+        self.assertEqual(looks.look("C:/no/such app.exe"), ("such app", None))
+        self.assertFalse(looks.look(explorer)[1].isNull())
 
     def test_single_items_are_picked_and_remembered(self):
         w.m.start_apps.return_value = [start_app("Steam"), start_app("KakaoTalk")]
@@ -218,6 +309,7 @@ class DashboardTests(WindowTest):
             trim.assert_not_called()
 
     def test_ram_buttons_only_trim_minimized_apps(self):
+        """An app that is open is minimized first, but only by its own button."""
         procs = {pid: process(pid, name) for pid, name in [(101, "Demo"), (102, "Demo"), (103, "Other")]}
         def metrics(ram):
             return (0, w.psutil.virtual_memory(), {}, {},
@@ -227,6 +319,7 @@ class DashboardTests(WindowTest):
                 patch.object(w.ct.windll.user32, "IsIconic", side_effect=lambda h: h.value != 2) as iconic, \
                 patch.object(w, "trim_minimized", return_value=True) as trim, \
                 patch.object(w, "usage", return_value=metrics(20)), patch.object(w.m, "clean") as clean, \
+                patch.object(w.ct.windll.user32, "ShowWindowAsync") as minimize, \
                 patch.object(w.ct.windll.user32, "PostMessageW") as close:
             prefs.return_value.value.return_value = []
             win = self.window()
@@ -235,22 +328,25 @@ class DashboardTests(WindowTest):
             self.app.processEvents()
             self.assertEqual(win.apps.item(0, 0).text(), "Demo")
             def ram_button():
-                return win.apps.cellWidget(0, 7).findChild(w.QPushButton, "primary")
-            self.assertFalse(ram_button().isEnabled())
+                return win.apps.cellWidget(0, 7).layout().itemAt(0).widget()
             self.assertEqual(win.apps.item(0, 6).text(), "창 열림")
             self.assertIn("1개", win.trim_button.text())
-            iconic.side_effect = None
-            iconic.return_value = True
-            win.check_windows()
-            self.assertEqual(win.apps.item(0, 6).text(), "최소화됨")
+            def minimized(window, how):
+                self.assertEqual((window.value in (1, 2), how), (True, 6))
+                iconic.side_effect = None
+                iconic.return_value = True
+            minimize.side_effect = minimized
             QTest.mouseClick(ram_button(), w.Qt.LeftButton)
             self.wait(win)
+            self.assertEqual(minimize.call_count, 2)
             trim.assert_called_once_with(procs[101], {1, 2})
+            self.assertEqual({win.apps.item(i, 6).text() for i in range(2)}, {"최소화됨"})
             self.assertIn("100.0 MB → 30.0 MB", win.delta.text())
             self.assertEqual(win.apps.item(0, 0).text(), "Other")
             win.trim_button.click()
             self.wait(win)
             self.assertEqual([call.args[0] for call in trim.call_args_list[1:]], [procs[101], procs[103]])
+            self.assertEqual(minimize.call_count, 2)
             for call in (clean, close, w.m.set_start_app, prefs.return_value.setValue):
                 call.assert_not_called()
             win.memory_modes[1].click()
@@ -300,16 +396,15 @@ class DashboardTests(WindowTest):
     def test_closing_waits_only_while_something_is_being_changed(self):
         jobs = ("overview", (([], 0), NO_APPS, []), True), ("cleaned", ((0, 0), 0, ([], 0)), False)
         for name, result, closes in jobs:
-            with patch.object(w.QMessageBox, "information"):
-                win = self.window()
-                ready = Event()
-                win.job(lambda: ready.wait(5) and result, getattr(win, name), "test")
-                win.close()
-                self.assertTrue(win.isVisible())
-                ready.set()
-                self.assertTrue(win.worker.wait(5000))
-                self.app.processEvents()
-                self.assertEqual(win.isVisible(), not closes, name)
+            win = self.window()
+            ready = Event()
+            win.job(lambda: ready.wait(5) and result, getattr(win, name), "test")
+            win.close()
+            self.assertTrue(win.isVisible())
+            ready.set()
+            self.assertTrue(win.worker.wait(5000))
+            self.app.processEvents()
+            self.assertEqual(win.isVisible(), not closes, name)
 
     def test_windows_settings(self):
         w.tuning.settings.return_value = [

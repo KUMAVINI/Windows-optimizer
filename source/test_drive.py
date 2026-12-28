@@ -5,7 +5,6 @@ from unittest.mock import patch, Mock
 import WinCheck as w
 import drive
 import maintenance as m
-from PySide6.QtGui import QShortcut
 from PySide6.QtTest import QTest
 from test_dashboard import WindowTest
 
@@ -90,7 +89,7 @@ class DriveTests(WindowTest):
         self.pause()
         self.click("old")
         self.assertEqual(self.names(), ["a.mov", "그 밖의 작은 파일 1개"])
-        self.page.findChild(QShortcut).activated.emit()         # Backspace
+        self.press(self.page, w.Qt.Key_Backspace)
         self.assertEqual(self.page.space.currentRow(), 0)       # the folder that was left
         self.page.trail.itemAt(0).widget().click()
         self.assertEqual(self.names(), top)
@@ -148,7 +147,7 @@ class DriveTests(WindowTest):
         now = folder("videos", m.Item("b.mov", 30))
         with patch.object(self.page, "ask", side_effect=[None, "trash", "erase", "erase"]) as ask, \
                 patch.object(w.Dashboard, "error") as error:
-            self.page.delete_button.click()
+            self.press(self.page, w.Qt.Key_Delete)
             m.remove.assert_not_called()
             m.remove.side_effect = [False, True, m.Changed(now)]
             self.page.delete_button.click()     # Windows cannot recycle the folder, so there is a second question

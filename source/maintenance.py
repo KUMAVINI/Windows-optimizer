@@ -342,10 +342,11 @@ def delete_unused(path):
     return True
 
 
-def clean(rows):
+def clean(rows, progress=lambda done: None):
     count = size = 0
     known = places()
-    for place, path, stamp in rows:
+    for done, (place, path, stamp) in enumerate(rows):
+        progress(done)
         try:
             if (place not in known or path.parent != place.root or (place.names and path.name not in place.names)
                     or linked(place.root.lstat()) or candidate(path, place) != stamp):

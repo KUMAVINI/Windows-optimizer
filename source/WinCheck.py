@@ -9,7 +9,8 @@ from ctypes import wintypes as wt
 from pathlib import Path
 from typing import NamedTuple
 import psutil
-from PySide6.QtCore import QEvent, QLibraryInfo, QPoint, QSettings, Qt, QThread, QTimer, QTranslator, Signal
+from PySide6.QtCore import QEvent, QFileInfo, QLibraryInfo, QPoint, QSettings, Qt, QThread, QTimer, QTranslator, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QScrollArea, QStackedWidget, QTableWidget, QVBoxLayout, QWidget)
 import dashboard
@@ -18,8 +19,10 @@ import maintenance as m
 import tuning
 from dashboard import button, date, fill, size, table
 from drive import DrivePage
+from programs import Programs, program
 
 WORTH = 50      # MB of RAM that an app must use to be worth reducing
+BROWSERS = {"chrome.exe": "Chrome", "msedge.exe": "Edge", "whale.exe": "웨일", "brave.exe": "Brave", "firefox.exe": "Firefox"}
 
 LATER, QUIET = "필요할 때 직접 열면 됩니다.", "앱을 열기 전까지 알림이 오지 않습니다."
 BROWSER = "브라우저를 처음 열 때 조금 느려질 뿐입니다."
@@ -105,6 +108,16 @@ def still_minimized(proc, expected):
     return proc.is_running() and all(ct.windll.user32.IsIconic(wt.HWND(h)) for h in expected)
 
 
+def put_aside(handles):
+    """Minimize windows and wait a moment until they are."""
+    user, limit = ct.windll.user32, time.monotonic() + 3
+    for handle in handles:
+        user.ShowWindowAsync(wt.HWND(handle), 6)
+    while not all(user.IsIconic(wt.HWND(h)) for h in handles) and time.monotonic() < limit:
+        time.sleep(.05)
+    time.sleep(.3)      # some work follows
+
+
 def trim_minimized(proc, expected):
     if not still_minimized(proc, expected):
         return False
@@ -172,10 +185,14 @@ class Report(NamedTuple):
     usage: tuple
 
 
+def counting(files, progress):
+    return lambda done: progress(f"파일 지우는 중 {done:,}/{len(files):,}")
+
+
 def run_plan(files, plan, progress=lambda text: None):
     """Do everything that was chosen. Whatever fails or has changed in the meantime is skipped."""
     changed, skipped = {"setting": [], "start": []}, 0
-    progress("Windows 설정과 시작 앱 바꾸는 중")
+    progress("설정 바꾸는 중")
     for group, change in (("setting", lambda row: tuning.change(row.key, True)),
                           ("start", lambda app: m.set_start_app(app, False))):
         for item in plan.get(group, ()):
@@ -184,13 +201,12 @@ def run_plan(files, plan, progress=lambda text: None):
                 changed[group].append(item)
             except (OSError, ValueError, subprocess.SubprocessError):
                 skipped += 1
-    progress("앱과 메모리 정리 중")
+    progress("메모리 정리 중")
     minimized, free = plan.get("trim", ()), psutil.virtual_memory().available
     trimmed = trim_apps(minimized)
     ram = max(0, psutil.virtual_memory().available - free) if trimmed else 0
     closing, missed = close_apps(plan.get("close", ()))
-    progress("파일 지우는 중")
-    removed, freed = m.clean(files)
+    removed, freed = m.clean(files, counting(files, progress))
     remaining = m.scan()
     progress("메모리 다시 측정 중")
     return Report(removed, freed, changed["setting"], changed["start"], trimmed, ram, closing,
@@ -257,6 +273,8 @@ class Dashboard(QWidget):
         self.resize(min(1180, room.width() * 94 // 100), min(790, room.height() * 90 // 100))
         self.move(room.center() - self.rect().center())
         self.settings = QSettings("WinCheck", "Preferences")
+        if place := self.settings.value("window"):
+            self.restoreGeometry(place)
         dashboard.use_theme(self.settings.value("theme", ""))
         try:
             self.choices = dict(json.loads(self.settings.value("choices", "{}")))
@@ -289,6 +307,7 @@ class Dashboard(QWidget):
         head.addWidget(self.status)
         self.worker.progress.connect(self.show_stage)
         self.refresh = button(head, "다시 검사", self.reload)
+        QShortcut(QKeySequence(Qt.Key_F5), self, lambda: None if self.worker.isRunning() else self.reload())
         dashboard.mark(self.refresh, "reload")
         main.addWidget(self.tabs, 1)
         self.callback = None
@@ -297,6 +316,11 @@ class Dashboard(QWidget):
         self.done = False               # its result is shown
         self.allowed_windows = {}
         self.ready_windows = {}
+        self.browsing = set()           # browsers that are running, so that their cache cannot be deleted
+        self.programs = Programs()
+        self.programs.changed.connect(self.dress)
+        self.programs.changed.connect(self.summary)
+        self.plain = dashboard.icon("app")
         self.excluded = set()
         self.disabled_groups = {kind for kind, default in (("temp", True), ("cache", False), ("report", False))
                                 if not self.choices.get("files:" + kind, default)}
@@ -314,7 +338,7 @@ class Dashboard(QWidget):
         dashboard.home(self)
         self.admin_link.setVisible(not m.ADMIN)
 
-        layout = self.page("파일 정리", "이름을 눌러 선택을 바꾸세요. 여기서는 화면에 보이는 체크된 항목만 삭제합니다.")
+        layout = self.page("파일 정리", "줄을 누르면 체크가 바뀌고, 제목을 누르면 정렬됩니다. 화면에 보이는 체크된 항목만 삭제합니다.")
         bar = QHBoxLayout()
         layout.addLayout(bar)
         self.search = QLineEdit()
@@ -335,16 +359,26 @@ class Dashboard(QWidget):
         for i, width in enumerate([110, 130, 270], 1):
             self.files.setColumnWidth(i, width)
         self.files.itemChanged.connect(self.summary)
+        self.files.cellClicked.connect(self.tick_file)
+        self.files.horizontalHeaderItem(1).setData(Qt.InitialSortOrderRole, Qt.DescendingOrder.value)
+        self.files.horizontalHeader().setSortIndicatorShown(True)
+        self.files.horizontalHeader().setSortIndicator(1, Qt.DescendingOrder)
+        self.files.horizontalHeader().sortIndicatorChanged.connect(
+            lambda *_: self.display_files((self.rows, self.scan_errors)))
         self.no_files = QLabel("선택한 조건에 맞는 파일이 없습니다.", objectName="muted")
         self.no_files.setAlignment(Qt.AlignCenter)
         self.no_files.hide()
         layout.addWidget(self.no_files, 1)
         bar = self.bottom_bar(layout)
         self.total = QLabel("검사 전", objectName="strong")
-        bar.addWidget(self.total, 1)
+        bar.addWidget(self.total)
+        self.outcome = dashboard.Elided(objectName="muted")     # of the last deletion
+        bar.addSpacing(8)
+        bar.addWidget(self.outcome, 1)
         self.delete = button(bar, "선택 항목 영구 삭제", self.remove)
         self.delete.setObjectName("danger")
         self.delete.setEnabled(False)
+        QShortcut(QKeySequence(Qt.Key_Delete), layout.parentWidget(), self.delete.click, Qt.WidgetWithChildrenShortcut)
 
         layout = self.page("시작 앱", "로그인할 때 저절로 열리는 앱입니다. 스위치를 끄면 다음 로그인부터 열리지 않고, 지금 실행 중인 앱은 그대로입니다.")
         self.startup = table(layout, ["앱 이름", "추천", "끄면 달라지는 점", "자동 실행"], 2)
@@ -508,6 +542,8 @@ class Dashboard(QWidget):
             self.undo_button.hide()
             self.done = False
         self.show_stage(title)
+        self.outcome.setText("")
+        self.outcome.setToolTip("")
         self.spinner.start()
         self.run_button.setEnabled(False)
         for i in range(self.tabs.count()):
@@ -554,7 +590,8 @@ class Dashboard(QWidget):
                 self.worker.requestInterruption()
                 self.worker.finished.connect(self.close)
             self.status.setText("검사를 멈추고 닫는 중…" if reading else "작업이 끝난 뒤 닫아 주세요.")
-            event.ignore()
+            return event.ignore()
+        self.settings.setValue("window", self.saveGeometry())
 
     def reload(self):
         if self.worker.isRunning():
@@ -598,15 +635,16 @@ class Dashboard(QWidget):
         resting = self.resting_apps()
         if group == "trim":
             ram = self.app_memory()
-            return [Option("trim:" + path, Path(path).stem, f"RAM {size(ram.get(path, 0) * 2**20)} 사용 중", owners[:1], True)
+            return [Option("trim:" + path, self.programs.name(path), f"RAM {size(ram.get(path, 0) * 2**20)} 사용 중",
+                           owners[:1], True)
                     for path, owners in sorted(resting.items(), key=lambda app: -ram.get(app[0], 0))
                     if ram.get(path, 0) >= WORTH and not self.choices.get("close:" + path)]
         known = set(self.allowed_windows.values())
         gone = {key[6:] for key, on in self.choices.items() if on and key.startswith("close:")} - known
-        return [Option("close:" + path, Path(path).stem,
+        return [Option("close:" + path, self.programs.name(path),
                        "지금은 실행 중이 아닙니다." if path in gone else "창이 모두 최소화되어 있습니다." if path in resting
                        else "창을 모두 최소화했을 때만 닫습니다.", resting.get(path, []), False, path in resting)
-                for apps in (known, gone) for path in sorted(apps, key=lambda app: Path(app).stem.lower())]
+                for apps in (known, gone) for path in sorted(apps, key=lambda app: self.programs.name(app).lower())]
 
     def remember(self, choices):
         """For the next start as well."""
@@ -643,16 +681,21 @@ class Dashboard(QWidget):
         self.toggle_button.setEnabled(bool(self.visible_files) and ready)
         self.delete.setEnabled(bool(visible) and ready)
         self.heading.setText("파일 정리" + (f"  ·  검사 제외 {self.scan_errors}건" if self.scan_errors else ""))
-        for kind, (check, detail) in self.groups.items():
-            count = sum(1 for place, _, _ in self.rows if place.kind == kind)
+        for kind, (check, _, view) in self.groups.items():
+            found = [stamp[0] for place, _, stamp in self.rows if place.kind == kind]
+            count = len(found)
             chosen = [stamp[0] for place, _, stamp in selected if place.kind == kind]
             check.setEnabled(bool(count) and ready)
             check.setTristate(False)
             check.setCheckState(Qt.Unchecked if not chosen else
                                 Qt.Checked if len(chosen) == count else Qt.PartiallyChecked)
-            part = f"{len(chosen)}/{count}개" if chosen and len(chosen) != count else f"{count}개"
-            detail.setText(f"{part}  ·  {size(sum(chosen))}" if chosen else part if count else "없음")
-            self.views[kind].setEnabled(bool(count) and ready)
+            part = f"{len(chosen):,}/{count:,}개" if chosen and len(chosen) != count else f"{count:,}개"
+            view.setText(f"{part}  ·  {size(sum(chosen or found))}" if count else "없음")
+            view.setEnabled(bool(count) and ready)
+            dashboard.flag(view, "quiet", not chosen)       # an amount that will stay
+        busy = sorted(self.browsing & {place.label.split(" · ")[0] for place, _, _ in self.rows if place.kind == "cache"})
+        self.groups["cache"][1].setText(f"{', '.join(busy)} 실행 중  ·  닫지 않으면 건너뜁니다" if busy else
+                                        "방문 기록과 로그인은 그대로입니다")
 
         empty = {"setting": "권장 설정이 모두 적용되어 있습니다", "start": "꺼도 되는 시작 앱이 없습니다",
                  "trim": "쓰지 않는 앱의 창을 최소화하면 여기에 나타납니다", "close": "앱을 골라 두면 창을 최소화했을 때 함께 닫습니다"}
@@ -873,6 +916,13 @@ class Dashboard(QWidget):
         self.no_files.setText("조건에 맞는 파일이 없습니다. 검색어나 종류를 바꿔 보세요." if self.rows else "정리할 파일이 없습니다.")
         self.summary()
 
+    def tick_file(self, row, column):
+        """The first column does this by itself."""
+        if column:
+            tick = self.files.item(row, 0)
+            tick.setCheckState(Qt.Unchecked if tick.checkState() == Qt.Checked else Qt.Checked)
+            self.files.setCurrentCell(row, 0)       # where the space bar changes it as well
+
     def checked(self, t, data):
         return [row for i, row in enumerate(data) if t.item(i, 0).checkState() == Qt.Checked]
 
@@ -885,8 +935,12 @@ class Dashboard(QWidget):
         for place, path, _ in self.checked(self.files, self.rows):
             self.excluded.discard(path)
             self.disabled_groups.discard(place.kind)
-        self.rows, skipped = result
-        self.scan_errors = skipped
+        rows, self.scan_errors = result
+        header = self.files.horizontalHeader()
+        key = (lambda row: row[1].name.casefold(), lambda row: row[2][0], lambda row: row[2][1],
+               lambda row: row[0].label)[header.sortIndicatorSection()]
+        self.rows = sorted(sorted(rows, key=lambda row: -row[2][0]), key=key,     # the largest first among equals
+                           reverse=header.sortIndicatorOrder() == Qt.DescendingOrder)
         self.files.blockSignals(True)
         fill(self.files, [(path.name, size(s[0]), date(s[1]), place.label if len(s) == 5 else
                            f"{place.label}  ·  파일 {s[5]:,}개") for place, path, s in self.rows], True)
@@ -894,11 +948,12 @@ class Dashboard(QWidget):
         for i, (place, path, stamp) in enumerate(self.rows):
             self.files.item(i, 0).setIcon(icons[len(stamp) > 5])
             self.files.item(i, 0).setToolTip(str(path))
+            self.files.item(i, 0).setData(Qt.UserRole, str(path))
             self.files.item(i, 3).setToolTip(str(path.parent))
             if path not in self.excluded and place.kind not in self.disabled_groups:
                 self.files.item(i, 0).setCheckState(Qt.Checked)
         self.files.blockSignals(False)
-        self.files.setToolTip(f"접근 오류 {skipped}건 제외")
+        self.files.setToolTip(f"접근 오류 {self.scan_errors}건 제외")
         self.filter_files()
 
     def forget(self, paths):
@@ -920,13 +975,18 @@ class Dashboard(QWidget):
         if QMessageBox.warning(self, "영구 삭제", self.total.text() + "\n휴지통을 거치지 않고 삭제할까요? 복구할 수 없습니다.",
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self.files.setEnabled(False)
-            self.job(lambda: (m.clean(selected), len(selected), m.scan()), self.cleaned, "선택 항목 삭제 중…")
+            self.job(lambda: (m.clean(selected, counting(selected, self.worker.progress.emit)), len(selected), m.scan()),
+                     self.cleaned, "파일 지우는 중")
 
     def cleaned(self, result):
         (count, n), total, remaining = result
         self.display_files(remaining)
         self.metrics_disk()
-        QMessageBox.information(self, "정리 결과", f"{count}개 삭제 · 파일 크기 {size(n)}\n변경 또는 접근 제한으로 {total-count}개 건너뜀")
+        parts = [f"{count:,}개 삭제  ·  {size(n)} 확보"] if count else []
+        if count < total:
+            parts.append(f"사용 중이거나 바뀐 {total - count:,}개는 남김")
+        self.outcome.setText("  ·  ".join(parts))
+        self.outcome.setToolTip(self.outcome.text())
 
     # Start apps
 
@@ -941,9 +1001,27 @@ class Dashboard(QWidget):
         for i, app in enumerate(self.entries):
             shared = "\n모든 사용자에게 적용됩니다. 바꾸려면 관리자 권한이 필요합니다." if app.hive == m.MACHINE else ""
             self.startup.item(i, 0).setToolTip((app.data[0] if app.data else app.name) + shared)
+            path = (program(app.data[0]) if app.data else
+                    QFileInfo(str(Path(app.key, app.value))).symLinkTarget() if app.source == "folder" else "")
+            self.startup.item(i, 0).setData(Qt.UserRole, path and str(Path(path)))
             self.startup.setCellWidget(i, 3, dashboard.boxed(dashboard.Switch(
                 app.on, about(app)[0] + " 자동 실행", lambda on, row=i: self.set_start(row, on))))
         self.count_startup()
+        self.dress()
+
+    def dress(self):
+        """Show the names and symbols of programs as far as they are known by now."""
+        self.apps.setSortingEnabled(False)
+        for t in (self.apps, self.startup):
+            for row in range(t.rowCount()):
+                cell = t.item(row, 0)
+                path = cell.data(Qt.UserRole)
+                name, symbol = self.programs.look(path) if path else (None, None)
+                if t is self.startup or path:
+                    cell.setIcon(symbol or self.plain)
+                if t is self.apps and path:
+                    cell.setText(name)
+        self.apps.setSortingEnabled(True)
 
     def spare(self):
         """The rows of apps that can be switched off without missing them."""
@@ -995,9 +1073,9 @@ class Dashboard(QWidget):
                 or (memory and self.memory_modes[1].isChecked())
                 or QApplication.activeModalWidget() or QApplication.activePopupWidget()):
             return
-        previous = self.allowed_windows, self.ready_windows
+        previous = self.allowed_windows, self.ready_windows, self.browsing
         self.refresh_targets()
-        if previous != (self.allowed_windows, self.ready_windows):
+        if previous != (self.allowed_windows, self.ready_windows, self.browsing):
             self.show_gpu() if memory else self.summary()
 
     def refresh_targets(self):
@@ -1022,6 +1100,8 @@ class Dashboard(QWidget):
             except (psutil.Error, OSError):
                 continue
         self.ready_windows = {pid: windows[pid] for pid, path in self.allowed_windows.items() if path not in active}
+        self.browsing = {BROWSERS[name.lower()] for name, pid, *_ in self.app_rows
+                         if name.lower() in BROWSERS and self.processes[pid].is_running()}
 
     def resting_apps(self):
         """Apps of which every window is minimized, with the processes that own the windows."""
@@ -1072,7 +1152,7 @@ class Dashboard(QWidget):
         self.memory_guide.setText(
             "<b>모든 프로세스의 사용량</b>　시스템 프로세스도 포함된 조회 전용 화면입니다.<br>"
             "VRAM은 그래픽 전용 메모리입니다. 공유 메모리는 RAM의 일부입니다." if details else
-            "<b>RAM 줄이기</b>　창을 모두 최소화(－)한 앱에만 쓸 수 있습니다. 앱은 닫히지 않습니다.<br>"
+            "<b>RAM 줄이기</b>　앱을 닫지 않고 RAM 사용량을 줄입니다. 열려 있는 창은 먼저 최소화합니다.<br>"
             "<b>창 닫기</b>　그래픽 메모리(VRAM)가 부족할 때 쓰세요. 먼저 작업을 저장하세요.")
         key = self.gpu_id()
         totals = gpu.totals(self.counters, key)
@@ -1124,7 +1204,6 @@ class Dashboard(QWidget):
         for pid, row in rows.items():
             row[4:] = ["—" if v is None else round(v/1048576, 1) for v in row[4:]]
             if grouped:
-                row[0] = Path(row[0]).stem
                 row.append("최소화됨" if pid in self.ready_windows else "창 열림")
         for column in (1, 2, 5):
             self.apps.setColumnHidden(column, grouped)
@@ -1138,21 +1217,25 @@ class Dashboard(QWidget):
             for i in range(self.apps.rowCount()):
                 pid = int(self.apps.item(i, 1).text())
                 path = self.allowed_windows[pid]
-                title = Path(path).stem
+                title = self.programs.name(path)
                 self.apps.item(i, 0).setToolTip(path)
+                self.apps.item(i, 0).setData(Qt.UserRole, path)
                 actions = QWidget()
                 line = QHBoxLayout(actions)
                 line.setContentsMargins(12, 6, 12, 6)
                 line.setSpacing(8)
-                trim = button(line, "RAM 줄이기", lambda _, p=pid: self.trim_now(p), True)
+                aside = pid in self.ready_windows
+                trim = button(line, "RAM 줄이기", lambda _, p=pid: self.trim_now(p), aside)
                 trim.setAccessibleName(title + " RAM 줄이기")
-                trim.setEnabled(pid in self.ready_windows)
-                trim.setToolTip("앱을 닫지 않고 RAM을 줄입니다. 다시 사용할 때 잠시 느려질 수 있습니다."
-                                if trim.isEnabled() else "앱의 모든 창에서 최소화(－)를 누르면 활성화됩니다.")
+                trim.setToolTip(("" if aside else "창을 모두 최소화한 다음 ")
+                                + "앱을 닫지 않고 RAM을 줄입니다. 다시 사용할 때 잠시 느려질 수 있습니다.")
                 close = button(line, "창 닫기", lambda _, p=pid: self.request_close(p))
                 close.setAccessibleName(title + " 창 닫기")
                 close.setToolTip("확인 후 앱에 창 닫기를 요청합니다. 강제 종료하지 않습니다.")
+                line.setStretch(0, 6)       # the same widths in every row
+                line.setStretch(1, 5)
                 self.apps.setCellWidget(i, 7, actions)
+            self.dress()
         resting = len(self.resting_apps())
         self.trim_button.setVisible(not details)
         self.trim_button.setEnabled(bool(resting))
@@ -1166,13 +1249,18 @@ class Dashboard(QWidget):
                 if pid is None and (key is None or luid == key)}
 
     def trim_now(self, pid=None):
-        """Reduce the RAM of one app, or of all that are minimized."""
+        """Reduce the RAM of one app, whose windows are minimized if necessary, or of all that are minimized."""
         if self.worker.isRunning():
             return
         path = self.allowed_windows.get(pid)
         targets = {app: owners[0] for app, owners in self.resting_apps().items() if pid is None or app == path}
+        opened = set()
+        if path and not targets:
+            windows = {p: handles for p, handles in window_map().items() if self.allowed_windows.get(p) == path}
+            if pid in windows:
+                targets, opened = {path: (self.processes[pid], windows[pid])}, set().union(*windows.values())
         if not targets:
-            return self.error("앱의 모든 창을 최소화한 뒤 다시 시도하세요.")
+            return self.error("앱의 창을 찾을 수 없습니다. ‘다시 검사’를 누른 뒤 다시 시도하세요.")
         memory = self.app_memory()
         previous = sum(memory.get(app, 0) for app in targets)
 
@@ -1180,23 +1268,28 @@ class Dashboard(QWidget):
             count, metrics = result
             self.metrics(metrics)
             left = [ram for app, ram in self.app_memory().items() if app in targets]
-            title = Path(path).stem if path else f"앱 {count}개"
+            title = self.programs.name(path) if path else f"앱 {count}개"
             if not count:
-                note = "건너뜀 · 모든 창을 최소화하고 권한을 확인하세요."
+                note = "줄이지 못했습니다. 최소화되지 않는 창이 있거나 권한이 없는 앱입니다."
             elif not left:
                 note = "RAM 정리 완료 · 앱 사용량을 다시 측정할 수 없습니다."
             else:
                 note = f"RAM {previous:,.1f} MB → {sum(left):,.1f} MB  ·  다시 사용하면 늘어날 수 있습니다."
             self.delta.setText(f"{title}  ·  {note}")
 
-        self.job(lambda: (trim_apps(list(targets.values())), usage()), done, "RAM 줄이고 사용량 측정 중")
+        def work():
+            if opened:
+                put_aside(opened)
+            return trim_apps(list(targets.values())), usage()
+
+        self.job(work, done, "RAM 줄이고 사용량 측정 중")
 
     def request_close(self, pid):
         proc = self.processes[pid]
         try:
             handles = close_targets(proc)
             if QMessageBox.question(self, "앱 닫기",
-                    f"{proc.name()}의 창 {len(handles)}개를 닫을까요?\n먼저 작업을 저장하세요. 강제로 종료하지 않습니다.\n"
+                    f"{self.programs.name(proc.exe())}의 창 {len(handles)}개를 닫을까요?\n먼저 작업을 저장하세요. 강제로 종료하지 않습니다.\n"
                     "앱이 백그라운드에 남으면 그래픽 메모리가 줄지 않을 수 있습니다.",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return

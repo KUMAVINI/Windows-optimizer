@@ -73,8 +73,7 @@ class Tile(QPushButton):
         self.free.setText("여유 " + size(disk.free))
         self.setToolTip(f"사용 {size(used)} / 전체 {size(disk.total)}")
         self.bar.setValue(round(100 * used / disk.total))
-        self.bar.setProperty("low", disk.free < disk.total / 10)
-        self.bar.style().polish(self.bar)
+        dashboard.flag(self.bar, "low", disk.free < disk.total / 10)
 
 
 class DrivePage(QWidget):
@@ -177,9 +176,8 @@ class DrivePage(QWidget):
         self.delete_button = button(bar, "삭제…", lambda: self.delete(self.targets()))
         self.delete_button.setObjectName("danger")
         dashboard.mark(self.delete_button, "bin", dashboard.RED)
-        back = QShortcut(QKeySequence(Qt.Key_Backspace), self)
-        back.setContext(Qt.WidgetWithChildrenShortcut)
-        back.activated.connect(self.go_up)
+        for key, action in ((Qt.Key_Backspace, self.go_up), (Qt.Key_Delete, self.delete_button.click)):
+            QShortcut(QKeySequence(key), self, action, Qt.WidgetWithChildrenShortcut)
         self.message()
 
     # Drives
@@ -365,6 +363,7 @@ class DrivePage(QWidget):
             path = item.path
             place = item.parent.path
             tick = QTableWidgetItem()
+            tick.setData(Qt.UserRole, str(path))
             tick.setData(Qt.AccessibleTextRole, item.name + " 선택")
             if any(above in self.chosen for above in item.above()):
                 tick.setCheckState(Qt.Checked)

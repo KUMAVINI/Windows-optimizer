@@ -1,6 +1,6 @@
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import gpu
 import WinCheck as w
 
@@ -65,7 +65,8 @@ class GPUChecks(unittest.TestCase):
 
     def test_ui_select_refresh_unplug(self):
         app = w.QApplication.instance() or w.QApplication([])
-        with patch.object(w.Dashboard, "job"), patch.object(w.Dashboard, "load_startup"):
+        with patch.object(w.Dashboard, "job"), patch.object(w.Dashboard, "load_startup"), \
+                patch.object(w, "QSettings", return_value=Mock(value=Mock(return_value=""))):     # not those of this PC
             window = w.Dashboard()
         rows = [("demo", 77, 0, 10)]
         ram = w.psutil.virtual_memory()

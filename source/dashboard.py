@@ -1,4 +1,6 @@
+import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QDir, QEvent, QRectF, QSize, QTimer
@@ -42,6 +44,7 @@ PATHS = {
     "close": "M5 5l14 14 M19 5L5 19",
     "tune": "M4 7h9 M17 7h3 M15 5v4 M4 12h3 M11 12h9 M9 10v4 M4 17h10 M18 17h2 M16 15v4",
     "shield": "M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6Z",
+    "app": "M4 5h16v14H4Z M4 9.5h16",
 }
 
 MARK = """<rect width="24" height="24" rx="7" fill="#4559e7"/>
@@ -69,6 +72,13 @@ def icon(name, color=GRAY, gap=0):
 def mark(button, name, color=GRAY, side=18, gap=8):
     button.setIcon(icon(name, color, gap))
     button.setIconSize(QSize(side * (24 + abs(gap)) // 24, side))
+
+
+def flag(widget, name, on):
+    """Set a property that the style sheet looks at."""
+    if widget.property(name) != on:
+        widget.setProperty(name, on)
+        widget.style().polish(widget)
 
 
 def font():
@@ -309,13 +319,32 @@ def link(label, action, arrow=True):
     return b
 
 
+class Line(QFrame):
+    """Something with a check box. Pressing it anywhere has the same effect."""
+    opener = None       # a button that is pressed instead while the check box cannot be used
+
+    def __init__(self, title, **options):
+        super().__init__(**options)
+        self.setAttribute(Qt.WA_Hover)
+        self.setCursor(Qt.PointingHandCursor)
+        self.check = QCheckBox(title)
+        self.check.setAttribute(Qt.WA_TransparentForMouseEvents)    # it would keep them to itself while it is disabled
+
+    def mousePressEvent(self, event):
+        event.accept()      # otherwise a menu takes it and closes
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            (self.check if self.check.isEnabled() or not self.opener else self.opener).click()
+
+
 def home(window):
     def section(title, lines):
         panel = QFrame(objectName="panel")
-        panel.setMaximumHeight(62 + 52 * lines)
+        panel.setMaximumHeight(57 + 52 * lines)
         layout.addWidget(panel, 100)
         rows = QVBoxLayout(panel)
-        rows.setContentsMargins(0, 10, 0, 6)
+        rows.setContentsMargins(1, 10, 1, 1)
         rows.setSpacing(0)
         header = QHBoxLayout()
         header.setContentsMargins(20, 0, 14, 6)
@@ -326,21 +355,22 @@ def home(window):
         rows.addLayout(header)
         return rows, header, heading
 
-    def add_row(rows, title, text):
-        frame = QFrame(objectName="row")
+    def add_row(rows, title, text, action):
+        frame = Line(title, objectName="row")
         frame.setMinimumHeight(40)
         line = QHBoxLayout(frame)
         line.setContentsMargins(20, 0, 14, 0)
         line.setSpacing(12)
         rows.addWidget(frame, 1)
-        check = QCheckBox(title)
-        check.setFixedWidth(160)
-        check.setCursor(Qt.PointingHandCursor)
-        line.addWidget(check)
+        frame.check.setFixedWidth(160)
+        line.addWidget(frame.check)
         note = Elided(objectName="muted")
         note.setText(text)
         line.addWidget(note, 1)
-        return line, check, note
+        frame.opener = link("", action, False)
+        frame.opener.setLayoutDirection(Qt.RightToLeft)
+        line.addWidget(frame.opener)
+        return frame.check, note, frame.opener
 
     page = QWidget()
     area = QScrollArea()
@@ -363,7 +393,8 @@ def home(window):
     window.caption = QLabel("검사 중", objectName="caption")
     window.amount = QLabel("검사 중", objectName="amount")
     window.note = QLabel(objectName="note")
-    window.note.setWordWrap(True)
+    for label in (window.amount, window.note):
+        label.setWordWrap(True)
     window.note.setTextFormat(Qt.PlainText)
     intro.addStretch()
     for widget in (window.caption, window.amount, window.note):
@@ -387,20 +418,17 @@ def home(window):
     header.addWidget(window.admin_link)
     header.addWidget(link("전체 파일 보기", lambda: window.view_group("")))
     window.groups = {}
-    window.views = {}
     for kind, title, description in [("temp", "임시 파일", "7일 넘게 바뀌지 않은 파일과 폴더"),
-                                     ("cache", "브라우저 캐시", "브라우저를 닫은 뒤에 지울 수 있습니다"),
+                                     ("cache", "브라우저 캐시", "방문 기록과 로그인은 그대로입니다"),
                                      ("report", "오류 기록", "앱이나 Windows가 멈췄을 때 남은 파일")]:
-        line, check, _ = add_row(rows, title, description)
+        check, note, view = add_row(rows, title, description, lambda _, key=kind: window.view_group(key))
         check.clicked.connect(lambda checked, key=kind: window.select_group(key, checked))
-        detail = QLabel("검사 중")
-        line.addWidget(detail)
-        view = link("", lambda _, key=kind: window.view_group(key))
+        view.setText("검사 중")
+        mark(view, "next", BLUE, 16, -4)
         view.setAccessibleName(title + " 목록 보기")
         view.setToolTip(title + " 목록 보기")
-        line.addWidget(view)
-        window.groups[kind] = check, detail
-        window.views[kind] = view
+        window.groups[kind] = check, note, view
+    view.parentWidget().setProperty("last", True)
 
     rows, header, _ = section("앱과 Windows", 4)
     window.alert_link = link("", lambda: window.tabs.setCurrentIndex(5))
@@ -408,39 +436,28 @@ def home(window):
     header.addWidget(window.alert_link)
     window.tasks = {}
     for key, title in [("setting", "Windows 설정"), ("start", "시작 앱 끄기"), ("trim", "RAM 줄이기"), ("close", "앱 닫기")]:
-        line, check, note = add_row(rows, title, "확인 중")
+        check, note, pick = add_row(rows, title, "확인 중", lambda _, group=key: window.pick(group))
         check.clicked.connect(lambda checked, group=key: window.choose(group, checked))
-        pick = link("", lambda _, group=key: window.pick(group), False)
-        pick.setLayoutDirection(Qt.RightToLeft)
         pick.setAccessibleName(title + " 항목 고르기")
-        line.addWidget(pick)
         window.tasks[key] = check, note, pick
+    pick.parentWidget().setProperty("last", True)
     layout.addStretch(1)
 
 
-class Choice(QWidget):
-    """A check box with a line that explains it and can be pressed as well."""
+class Choice(Line):
+    """A check box with a line that explains it."""
     def __init__(self, title, note, ticked, action):
-        super().__init__()
+        super().__init__(title, objectName="choice")
         lines = QVBoxLayout(self)
         lines.setContentsMargins(12, 5, 18, 7)
         lines.setSpacing(0)
-        self.check = QCheckBox(title)
         self.check.setChecked(ticked)
         self.check.toggled.connect(action)
         lines.addWidget(self.check)
         if note:
             lines.addWidget(QLabel(note, objectName="hint"))
-        self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setFocusProxy(self.check)
-
-    def mousePressEvent(self, event):
-        event.accept()      # otherwise the menu takes it and closes
-
-    def mouseReleaseEvent(self, event):
-        if self.rect().contains(event.position().toPoint()):
-            self.check.click()
 
 
 def picker(parent, options, more, action):
@@ -548,6 +565,19 @@ def align(column, numbers):
     return (Qt.AlignRight if column in numbers else Qt.AlignLeft) | Qt.AlignVCenter
 
 
+def place_menu(t, point):
+    """Opened by a right click on a row whose first cell knows a path."""
+    cell = t.item(t.rowAt(point.y()), 0)
+    if path := cell and cell.data(Qt.UserRole):
+        menu = QMenu(t)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.addAction("탐색기에서 보기", lambda: subprocess.Popen(
+            f'"{os.environ["SystemRoot"]}\\explorer.exe" /select,"{path}"'))
+        menu.addAction("경로 복사", lambda: QApplication.clipboard().setText(path))
+        menu.popup(t.viewport().mapToGlobal(point))
+        return menu
+
+
 def table(layout, labels, stretch, numbers=()):
     t = QTableWidget(0, len(labels))
     t.numbers = numbers         # columns whose digits line up on the right
@@ -564,6 +594,8 @@ def table(layout, labels, stretch, numbers=()):
     t.setEditTriggers(QTableWidget.NoEditTriggers)
     t.setSelectionBehavior(QTableWidget.SelectRows)
     t.setShowGrid(False)
+    t.setContextMenuPolicy(Qt.CustomContextMenu)
+    t.customContextMenuRequested.connect(lambda point: place_menu(t, point))
     layout.addWidget(t, 1)
     return t
 
@@ -604,6 +636,9 @@ QFrame#side {background:@side;border:0;border-right:1px solid @line}
 QFrame#stats {background:@quiet;border-radius:12px}
 QFrame#panel {background:@panel;border:1px solid @line;border-radius:14px}
 QFrame#row {border:0;border-top:1px solid @line}
+QFrame#row:hover,QFrame#choice:hover {background:@quiet}
+QFrame#row[last="true"] {border-bottom-left-radius:13px;border-bottom-right-radius:13px}
+QFrame#choice {border:0;border-radius:8px}
 QFrame#setting {border:0;border-bottom:1px solid @line}
 QLabel#qt_msgbox_label {min-width:340px;padding:8px 14px 4px 6px}
 QLabel#qt_msgbox_informativelabel {min-width:340px;padding:0 14px 10px 6px;color:@muted}
@@ -624,6 +659,7 @@ QPushButton#nav:checked {background:@soft;color:@accent;font-weight:bold}
 QPushButton#run {background:#f1f3ff;color:#3143b8;border:2px solid transparent;border-radius:12px;padding:13px 26px;font-size:17px;font-weight:bold}
 QPushButton#run:hover {background:white}
 QPushButton#link {background:transparent;color:@accent;border-color:transparent;padding:6px 8px}
+QPushButton#link[quiet="true"] {color:@muted}
 QPushButton#link:hover {background:@soft}
 QPushButton#crumb {background:transparent;color:@accent;border-color:transparent;padding:6px 7px}
 QPushButton#crumb:hover {background:@soft}
