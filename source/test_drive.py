@@ -78,6 +78,16 @@ class DriveTests(WindowTest):
             self.assertEqual([self.page.tiles[root].bar.property("low") for root in ("C:\\", "D:\\")], [True, False])
             self.assertFalse(self.page.tiles["E:\\"].isVisible())
 
+    def test_first_look_needs_one_click(self):
+        self.show()
+        with patch.object(drive, "SYSTEM", "C:\\"), patch.object(m, "analyze", return_value=(tree(), 0)) as analyze:
+            self.page.message()
+            self.assertEqual(self.page.tip_button.text(), "C: 드라이브 분석")
+            self.page.tip_button.click()
+            self.assertTrue(self.page.tip_button.isHidden())
+            self.wait(self.win)
+        self.assertEqual((analyze.call_args.args[0], self.page.tiles["C:\\"].isChecked()), ("C:\\", True))
+
     def test_moving_around_needs_no_second_analysis(self):
         self.analyze()
         top = ["videos", "setup.iso", "Windows", "그 밖의 작은 파일 1개"]
@@ -204,6 +214,42 @@ class DriveTests(WindowTest):
             self.wait(self.win)
             self.assertIn("중지", self.page.tip_title.text())
             self.assertTrue(self.page.tip.isVisible())
+
+    def test_what_cannot_be_seen_is_not_deleted(self):
+        self.analyze()
+        self.click("setup.iso", 0)
+        with patch.object(m, "analyze", side_effect=InterruptedError):      # stopped on another drive
+            self.page.tiles["C:\\"].click()
+            self.wait(self.win)
+        with patch.object(self.page, "ask", return_value=None) as ask:
+            self.press(self.page, w.Qt.Key_Delete)
+            ask.assert_not_called()
+            self.page.tiles["D:\\"].click()                                 # the choice is still there
+            self.assertIn("1개 선택", self.page.total.text())
+            self.press(self.page, w.Qt.Key_Delete)
+            ask.assert_called_once()
+        drive.drives.return_value = {"C:\\": True}                          # the drive was taken out
+        self.show()
+        self.page.load()
+        self.assertEqual((self.page.trees, self.page.chosen, self.page.folder), ({}, {}, None))
+        self.until(lambda: not self.page.reading)
+
+    def test_deleted_folder_leaves_every_list(self):
+        self.analyze()
+        whole = self.page.trees["D:\\"]
+        part = folder("D:\\videos", folder("old", m.Item("a.mov", 40), small=5), m.Item("b.mov", 30))
+        self.page.trees["D:\\videos\\old"] = folder("D:\\videos\\old", m.Item("a.mov", 40), small=5)
+        self.page.root = "D:\\videos"
+        with patch.object(m, "analyze", return_value=(part, 0)):
+            self.page.analyze()
+            self.wait(self.win)
+        self.click("old", 0)
+        m.remove.return_value = True
+        with patch.object(self.page, "ask", return_value="trash"):
+            self.page.delete_button.click()
+            self.wait(self.win)
+        self.assertEqual((self.names(), part.size, whole.size), (["b.mov"], 30, 63))
+        self.assertEqual((set(self.page.trees), self.page.chosen), ({"D:\\", "D:\\videos"}, {}))
 
     def test_bins_are_emptied_only_after_confirmation(self):
         for place in ("", None, "D:/folder"):

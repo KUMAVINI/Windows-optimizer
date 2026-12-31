@@ -137,7 +137,7 @@ class DashboardTests(WindowTest):
                 patch.object(w, "close_targets", return_value={12}), \
                 patch.object(w, "trim_minimized", side_effect=[True, False]) as trim:
             plan = {"setting": [setting], "start": [app], "trim": [(1, {1}), (2, {2})], "close": [(None, {15})]}
-            report = w.run_plan([], plan, stages.append)
+            report = w.run_plan([], plan, lambda text, share: stages.append(text))
             self.assertEqual(trim.call_count, 2)
             self.assertEqual((report.settings, report.starts), ([setting], [app]))
             self.assertEqual((report.trimmed, report.ram, report.closing, report.skipped), (1, 64, 0, 2))
@@ -211,6 +211,51 @@ class DashboardTests(WindowTest):
             under = win.childAt(place)
             QTest.mouseClick(under, w.Qt.LeftButton, pos=under.mapFrom(win, place))
             self.assertEqual(win.tabs.currentIndex(), 3)
+
+    def test_first_page_tells_what_is_running_and_what_is_left(self):
+        names = "discord", "Steam", "slack", "Code"
+        with patch.object(w, "window_map", return_value={}):
+            win = self.window()
+            win.metrics((1, w.psutil.virtual_memory(), {}, {}, [(name + ".exe", i, 0, 9) for i, name in enumerate(names)],
+                         {i: process(i, name) for i, name in enumerate(names)}))
+            win.display_files(([(w.m.Place("cache", name, Path("C:/")), Path("C:/", name), (60 << 20, 0, 0, 0, 0, 3))
+                                for name in ("Discord", "Slack", "Steam", "pip")], 0))
+            self.assertIn("Discord, Slack 외 1개 실행 중", win.groups["cache"][1].text())
+            self.assertIn("240.0 MB 더", win.note.text())
+            win.groups["cache"][0].click()
+            self.assertEqual(win.amount.text(), "240.0 MB")
+            self.assertNotIn("더 있습니다", win.note.text())
+            win.view_group("cache")
+            win.search.setText("discord 캐시")         # the folder itself has another name in most apps
+            self.assertEqual([win.files.item(i, 0).text() for i in win.visible_files], ["Discord 캐시"])
+
+    def test_side_tells_what_the_pc_lacks(self):
+        win, GB = self.window(), 1 << 30
+        for free, ram, video, expected in ((50, 8, 2, "여유 있음"), (50, 8, 7.9, "VRAM 부족"), (50, 1, 7.9, "RAM 부족"), (5, 1, 2, "공간 부족")):
+            with patch.object(w.psutil, "disk_usage", return_value=Mock(total=100*GB, free=free*GB)):
+                win.metrics((5, Mock(total=16*GB, available=ram*GB, percent=1), {1: ("Card", 8*GB), 2: ("Basic", None)},
+                             {(1, 0, None): (int(video*GB), 0)}, [], {}))
+            self.assertEqual((win.verdict.text(), win.verdict.property("low")), (expected, expected != "여유 있음"))
+        self.assertEqual([bar.value() for bar in win.meters], [5, 94, 25, 95])
+
+    def test_progress_of_the_big_button(self):
+        gate = Event()
+
+        def clean(files, progress):
+            progress(1)
+            gate.wait(5)
+            return 2, 20
+        with patch.object(w.m, "clean", side_effect=clean), patch.object(w, "usage", return_value=NO_APPS):
+            win = self.window()
+            win.display_files(([(TEMP, Path(f"C:/{name}.tmp"), (10, 0, 0, 0, 0)) for name in "ab"], 0))
+            win.run_button.click()
+            self.until(lambda: win.work_bar.value() == 50)
+            self.assertTrue(win.work_bar.isVisible())
+            self.assertIn("1/2", win.amount.text())
+            gate.set()
+            self.wait(win)
+        self.assertFalse(win.work_bar.isVisible())
+        self.assertIn("20.0 B", win.amount.text())
 
     def test_place_of_a_row_can_be_opened(self):
         win = self.window()

@@ -20,7 +20,9 @@ TEMP = LOCAL / "Temp"
 ADMIN = bool(ct.windll.shell32.IsUserAnAdmin())
 WEEK = 7 * 86400
 BROWSERS = {"Chrome": "Google/Chrome", "Edge": "Microsoft/Edge", "웨일": "Naver/Naver Whale",
-            "Brave": "BraveSoftware/Brave-Browser"}
+            "Brave": "BraveSoftware/Brave-Browser", "Vivaldi": "Vivaldi"}
+# What tools for programmers have downloaded. They fetch it again when they need it.
+TOOLS = {"pip": ("pip", "cache"), "npm": ("npm-cache", "_cacache"), "uv": ("uv", "cache")}
 # Compiled for one version of the graphics driver. The next version makes its own and leaves these behind.
 SHADERS = {"NVIDIA": "NVIDIA/DXCache NVIDIA/GLCache NVIDIA/PerDriverVersion/DXCache",
            "Advanced Micro Devices": "AMD/DxCache AMD/DxcCache AMD/GLCache AMD/VkCache",
@@ -197,6 +199,16 @@ def old_shaders():
             for base in (LOCAL, LOCAL.with_name("LocalLow"))]
 
 
+def web_apps():
+    """Apps that are a browser inside, such as Discord or Steam, and the folder of each that is like a browser profile."""
+    found = [(path.name, path) for path in Path(os.environ["APPDATA"]).glob("*")]
+    for folders in "*", "Packages/MSTeams_*/LocalCache/Microsoft/MSTeams":
+        found += [(path.parents[1].name, path) for path in LOCAL.glob(folders + "/EBWebView/*")]
+    found.append(("Steam", LOCAL / "Steam/htmlcache/Default"))
+    return [(name[:1].upper() + name[1:], path) for name, path in found
+            if (path / "Cache/Cache_Data/index").is_file() and (path / "Local Storage").is_dir()]
+
+
 def places():
     reports = "Microsoft/Windows/WER/ReportArchive", "Microsoft/Windows/WER/ReportQueue"
     found = [Place("temp", "사용자 임시 폴더", TEMP), Place("report", "앱 오류 덤프", LOCAL / "CrashDumps")]
@@ -207,6 +219,10 @@ def places():
                                ("Cache", "Code Cache", "GPUCache"), 0))
     for cache in sorted((LOCAL / "Mozilla/Firefox/Profiles").glob("*/cache2")):
         found.append(Place("cache", "Firefox", cache.parent, ("cache2",), 0))
+    for name, profile in web_apps():
+        found += [Place("cache", name, profile / "Cache", ("Cache_Data",), 0),      # an app may keep its own files next to it
+                  Place("cache", name, profile, ("Code Cache", "GPUCache"), 0)]
+    found += [Place("cache", name, LOCAL / folder, (cache,), 0) for name, (folder, cache) in TOOLS.items()]
     if ADMIN:
         found += [Place("temp", "Windows 임시 폴더", WINDOWS / "Temp"),
                   Place("report", "Windows 오류 덤프", WINDOWS / "LiveKernelReports"),
@@ -406,6 +422,13 @@ class Item:
             self.children = []
             for item in now.children:
                 self.add(item)
+
+    def find(self, path):
+        """What the list has at this path, or nothing."""
+        item = self if path.is_relative_to(self.path) else None
+        for name in path.relative_to(self.path).parts if item else ():
+            item = item and next((child for child in item.children or () if child.name == name), None)
+        return item
 
     def large_files(self):
         pending = [self]

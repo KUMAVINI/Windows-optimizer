@@ -10,12 +10,13 @@ from threading import Thread
 import psutil
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
-                               QPushButton, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 import dashboard
 import maintenance as m
-from dashboard import button, date, link, size, table
+from dashboard import button, date, link, meter, size, table
 
+SYSTEM = os.environ["SystemDrive"] + "\\"
 SHOWN = 300             # rows of one folder; the smaller ones are added up in the last row
 
 
@@ -63,17 +64,14 @@ class Tile(QPushButton):
         line.addWidget(QLabel(root[:2], objectName="strong"))
         self.free = QLabel("확인 중…", objectName="small")
         line.addWidget(self.free, 1, Qt.AlignRight)
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(6)
+        self.bar = meter(6)
         box.addWidget(self.bar)
 
     def show_disk(self, disk):
         used = disk.total - disk.free
         self.free.setText("여유 " + size(disk.free))
         self.setToolTip(f"사용 {size(used)} / 전체 {size(disk.total)}")
-        self.bar.setValue(round(100 * used / disk.total))
-        dashboard.flag(self.bar, "low", disk.free < disk.total / 10)
+        dashboard.show_share(self.bar, used, disk.total)
 
 
 class DrivePage(QWidget):
@@ -160,10 +158,12 @@ class DrivePage(QWidget):
         for widget in (symbol, self.tip_title, self.tip_text):
             widget.setAlignment(Qt.AlignCenter)
             tip.addWidget(widget)
-        self.tip_bar = QProgressBar()
-        self.tip_bar.setTextVisible(False)
-        self.tip_bar.setFixedSize(480, 10)
+        self.tip_bar = meter(10)
+        self.tip_bar.setFixedWidth(480)
         tip.addWidget(self.tip_bar)
+        self.tip_button = button(tip, "", lambda: self.show_drive(self.root or SYSTEM), True)
+        tip.setAlignment(self.tip_button, Qt.AlignCenter)
+        tip.insertSpacing(4, 6)
 
         bar = QHBoxLayout()
         bar.setSpacing(10)
@@ -202,6 +202,11 @@ class DrivePage(QWidget):
         if self.root and Path(self.root).anchor not in found:
             self.root = self.folder = None
             self.message()
+        if any(Path(root).anchor not in found for root in self.trees):      # another stick may take its letter
+            self.trees = {root: tree for root, tree in self.trees.items() if Path(root).anchor in found}
+            self.chosen = {item: known for item, known in self.chosen.items() if item.path.anchor in found}
+            if self.folder:
+                self.summary()
         self.mark_drive()
         self.show_bin()
 
@@ -253,14 +258,18 @@ class DrivePage(QWidget):
 
     # Analysis
 
-    def message(self, title="무엇이 공간을 쓰고 있나요?", text="위에서 드라이브를 누르면 큰 폴더와 파일을 찾아 줍니다."):
+    def message(self, title="무엇이 공간을 쓰고 있나요?", text="큰 폴더와 파일을 찾아 줍니다. 다른 드라이브는 위에서 고르세요."):
         """Instead of the list, as long as there is none."""
         for widget in (self.location, self.space, self.clear, self.delete_button):
             widget.hide()
+        self.delete_button.setEnabled(False)        # its key would still work, for a choice that cannot be seen
         self.total.setText("")
         self.tip_title.setText(title)
         self.tip_text.setText(text)
         self.tip_bar.hide()
+        root = self.root or SYSTEM
+        self.tip_button.setText(f"{root[:2]} 드라이브 분석" if len(root) == 3 else "이 폴더 분석")
+        self.tip_button.show()
         self.tip.show()
 
     def analyze(self):
@@ -269,6 +278,7 @@ class DrivePage(QWidget):
         names = [item.name for item in way[1:]] if way and way[0] is self.trees.get(root) else []
         self.folder = None
         self.message(f"{root} 분석 중")
+        self.tip_button.hide()
         self.counted(0, 0)
 
         def show(result):
@@ -509,7 +519,7 @@ class DrivePage(QWidget):
         def work():
             results = []
             for i, args in enumerate(plan, 1):
-                progress(f"{len(plan)}개 중 {i}번째 삭제 중")
+                progress(f"{len(plan)}개 중 {i}번째 삭제 중", (i - 1) / len(plan))
                 try:
                     results.append(m.remove(*args, permanent=permanent))
                 except (OSError, ValueError) as exc:
@@ -523,11 +533,16 @@ class DrivePage(QWidget):
         full = [item for item, result in zip(items, results) if result is False]
         kept = [(item, result) for item, result in zip(items, results) if isinstance(result, Exception)]
         amount, paths = sum(item.size for item in done), [item.path for item in done]
-        for item in done:
+        for item, path in zip(done, paths):
             if item in (self.folder, *self.folder.above()):
                 self.folder = item.parent
-            self.chosen.pop(item)
-            item.drop()
+            for root, tree in list(self.trees.items()):     # a folder of a drive may have been analyzed by itself as well
+                if tree.path.is_relative_to(path):
+                    del self.trees[root]
+                elif same := tree.find(path):
+                    same.drop()
+        self.chosen = {item: known for item, known in self.chosen.items()
+                       if not any(item.path.is_relative_to(path) for path in paths)}
         for item, problem in kept:
             if isinstance(problem, m.Changed):
                 if item in self.folder.above():     # what is shown was replaced

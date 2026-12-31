@@ -4,10 +4,10 @@ import subprocess
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QDir, QEvent, QRectF, QSize, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
-                               QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget, QWidgetAction)
 
 QDir.addSearchPath("art", str(Path(__file__).with_name("art")))
@@ -191,18 +191,46 @@ class CheckColumn(QStyledItemDelegate):
         return super().editorEvent(event, model, option, index)
 
 
-class Number(QStyledItemDelegate):
-    """Shows 1300.5 as 1,300 while the table still sorts by the exact number."""
+class Megabytes(QStyledItemDelegate):
+    """Shows 1300.5 as 1.3 GB while the table still sorts by the exact number."""
     def displayText(self, value, locale):
-        return f"{value:,.0f}" if isinstance(value, (int, float)) else str(value)
+        if not isinstance(value, (int, float)):
+            return str(value)
+        return f"{value / 1024:,.1f} GB" if value >= 1000 else f"{value:,.0f} MB"
 
 
-class SpaceBar(QStyledItemDelegate):
-    def paint(self, painter, option, index):
+class Drawn(QStyledItemDelegate):
+    """Draws something of its own instead of the text of a cell."""
+    def empty(self, painter, option, index):
         option = QStyleOptionViewItem(option)
         self.initStyleOption(option, index)
         option.text = ""
         option.widget.style().drawControl(QStyle.CE_ItemViewItem, option, painter, option.widget)
+
+
+class Badge(Drawn):
+    def paint(self, painter, option, index):
+        self.empty(painter, option, index)
+        if not index.data():
+            return
+        face = font()
+        face.setPixelSize(13)
+        face.setBold(True)
+        pill = QRectF(option.rect.left() + 10, option.rect.center().y() - 11, QFontMetrics(face).horizontalAdvance(index.data()) + 16, 23)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setFont(face)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(colors["soft"]))
+        painter.drawRoundedRect(pill, 6, 6)
+        painter.setPen(QColor(colors["accent"]))
+        painter.drawText(pill, Qt.AlignCenter, index.data())
+        painter.restore()
+
+
+class SpaceBar(Drawn):
+    def paint(self, painter, option, index):
+        self.empty(painter, option, index)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         room = QRectF(option.rect).adjusted(12, 0, -10, 0)
@@ -217,6 +245,22 @@ class SpaceBar(QStyledItemDelegate):
             painter.setBrush(QColor(BLUE))
             painter.drawRoundedRect(bar, 4, 4)
         painter.restore()
+
+
+def meter(height, **options):
+    """A bar without a number."""
+    bar = QProgressBar(**options)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(height)
+    return bar
+
+
+def show_share(bar, used, total, limit=.9):
+    """How much of something is used, in red if hardly any is left. Returns whether it is."""
+    share = used / total if total else 0
+    bar.setValue(round(100 * share))
+    flag(bar, "low", share > limit)
+    return share > limit
 
 
 def segments(titles, action):
@@ -276,17 +320,24 @@ def sidebar(window, frame):
     nav.addStretch()
     window.stats = QFrame(objectName="stats")
     metrics = QVBoxLayout(window.stats)
-    metrics.setContentsMargins(14, 12, 14, 13)
-    metrics.setSpacing(7)
-    metrics.addWidget(QLabel("PC 상태", objectName="strong"))
-    window.cards = []
+    metrics.setContentsMargins(14, 11, 14, 14)
+    metrics.setSpacing(4)
+    head = QHBoxLayout()
+    head.addWidget(QLabel("PC 상태", objectName="strong"))
+    window.verdict = QLabel(objectName="badge")
+    head.addWidget(window.verdict, 0, Qt.AlignRight)
+    metrics.addLayout(head)
+    window.cards, window.meters = [], []
     for title in ("CPU", "RAM", "그래픽", "C: 여유"):
+        metrics.addSpacing(3)
         row = QHBoxLayout()
         row.addWidget(QLabel(title, objectName="small"))
         value = QLabel("—", objectName="value")
         row.addWidget(value, 1, Qt.AlignRight)
         window.cards.append(value)
+        window.meters.append(meter(4))
         metrics.addLayout(row)
+        metrics.addWidget(window.meters[-1])
     window.disk_label = row.itemAt(0).widget()
     nav.addWidget(window.stats)
     nav.addSpacing(12)
@@ -397,7 +448,9 @@ def home(window):
         label.setWordWrap(True)
     window.note.setTextFormat(Qt.PlainText)
     intro.addStretch()
-    for widget in (window.caption, window.amount, window.note):
+    window.work_bar = meter(10, objectName="work")      # with the gap above it, so that nothing moves while it is hidden
+    window.work_bar.hide()
+    for widget in (window.caption, window.amount, window.note, window.work_bar):
         intro.addWidget(widget)
     intro.addStretch()
     window.run_button = QPushButton("검사 중…", objectName="run")
@@ -419,7 +472,7 @@ def home(window):
     header.addWidget(link("전체 파일 보기", lambda: window.view_group("")))
     window.groups = {}
     for kind, title, description in [("temp", "임시 파일", "7일 넘게 바뀌지 않은 파일과 폴더"),
-                                     ("cache", "브라우저 캐시", "방문 기록과 로그인은 그대로입니다"),
+                                     ("cache", "브라우저·앱 캐시", "방문 기록과 로그인은 그대로입니다"),
                                      ("report", "오류 기록", "앱이나 Windows가 멈췄을 때 남은 파일")]:
         check, note, view = add_row(rows, title, description, lambda _, key=kind: window.view_group(key))
         check.clicked.connect(lambda checked, key=kind: window.select_group(key, checked))
@@ -627,7 +680,7 @@ QLabel#value,QLabel#strong {font-weight:bold}
 QLabel#heading {font-size:17px;font-weight:bold}
 QLabel#logo {font-size:21px;font-weight:bold}
 QLabel#badge,QLabel#alert {border-radius:6px;padding:1px 8px;font-size:13px;font-weight:bold;color:@accent;background:@soft}
-QLabel#alert {color:@danger;background:@alert}
+QLabel#alert,QLabel#badge[low="true"] {color:@danger;background:@alert}
 QLabel#guide {background:@quiet;border:1px solid @line;border-radius:12px;padding:12px 18px;color:@muted}
 QLabel#caption {color:white;font-weight:bold}
 QLabel#amount {color:white;font-size:32px;font-weight:bold}
@@ -714,7 +767,10 @@ QTableCornerButton::section {background:transparent;border:0}
 QProgressBar {background:@track;border:0;border-radius:5px}
 QProgressBar::chunk {background:#6a7bf0;border-radius:5px}
 QPushButton#tile QProgressBar,QPushButton#tile QProgressBar::chunk {border-radius:3px}
+QFrame#stats QProgressBar,QFrame#stats QProgressBar::chunk {border-radius:2px}
 QProgressBar[low="true"]::chunk {background:#d9566f}
+QProgressBar#work {background:rgba(255,255,255,60);border-radius:3px;margin-top:4px}
+QProgressBar#work::chunk {background:white;border-radius:3px}
 QScrollBar:vertical {background:transparent;width:13px;margin:3px}
 QScrollBar:horizontal {background:transparent;height:13px;margin:3px}
 QScrollBar::handle {background:@scroll;border-radius:3px}

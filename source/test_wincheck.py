@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import _winapi
 from pathlib import Path
 from unittest.mock import patch
 import maintenance as m
@@ -69,6 +70,26 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual([child.path for child in item.children], [sub/"하위"])
             with self.assertRaises(OSError):
                 m.analyze(root/"missing")
+
+    @unittest.skipUnless(m.ADMIN, "Only an administrator may read the file table of a drive")
+    def test_whole_drive_shows_the_same_as_its_folders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sub = root/"한글 경로"/("긴 이름 " * 20 + "끝")
+            sub.mkdir(parents=True)
+            for path, size in ((sub/"large.bin", 3 << 20), (sub/"small.txt", 3), (root/"cloud.bin", 2 << 20),
+                               (root/"gone.bin", 4 << 20)):
+                path.write_bytes(bytes(size))
+            os.link(sub/"large.bin", root/"second name.bin")
+            _winapi.CreateJunction(str(sub), str(root/"link"))
+            subprocess.run(["attrib", "+o", root/"cloud.bin"], check=True)
+            (root/"gone.bin").unlink()
+
+            def content(item):
+                return item.path, item.size, item.files, sorted(map(content, item.children or ()))
+            by_folder, skipped = m.analyze(root)
+            self.assertEqual((by_folder.size, by_folder.files, skipped), ((6 << 20) + 3, 4, 1))
+            self.assertEqual(content(m.analyze(Path(root.anchor))[0].find(root)), content(by_folder))
 
     def test_analysis_can_be_stopped(self):
         with patch.object(m.subprocess, "Popen") as start:
@@ -271,6 +292,25 @@ class MaintenanceTests(unittest.TestCase):
                                           (place, root/"Cache"/"data", stamp)]), (0, 0))
                 self.assertEqual(m.clean(rows), (1, 1))
             self.assertEqual(os.listdir(root), ["Bookmarks"])
+
+    def test_apps_and_tools_lose_nothing_but_their_cache(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, APPDATA=folder + "\\Roaming"), \
+                patch.multiple(m, LOCAL=Path(folder)/"Local", TEMP=Path(folder)/"Temp", BROWSERS={}, ADMIN=False), \
+                patch.object(m, "old_shaders", return_value=[]):
+            chat, game, other = Path(folder)/"Roaming"/"chat", m.LOCAL/"Game"/"EBWebView"/"Default", Path(folder)/"Roaming"/"Editor"
+            caches = {"Cache/Cache_Data/index", "Code Cache/js/1", "GPUCache/data_0"}
+            keep = {"Cache/own.txt", "Local Storage/login", "Network/Cookies"}
+            files = [app/name for app in (chat, game, other) for name in caches | keep]
+            for path in (*files, m.LOCAL/"pip"/"cache"/"wheels"/"a.whl", m.LOCAL/"pip"/"pip.ini"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"1")
+            (other/"Cache"/"Cache_Data"/"index").rename(other/"Cache"/"Cache_Data"/"notes.txt")     # not made by a browser
+            rows, skipped = m.scan()
+            self.assertEqual((sorted(place.label for place, _, _ in rows), skipped), (["Chat"]*3 + ["Game"]*3 + ["pip"], 0))
+            self.assertEqual(m.clean(rows), (7, 7))
+            for app, expected in ((chat, 3), (game, 3), (other, 6), (m.LOCAL/"pip", 1)):
+                self.assertEqual(sum(path.is_file() for path in app.rglob("*")), expected, app)
+            self.assertTrue(all((app/name).exists() for app in (chat, game) for name in keep))
 
     def test_caches_of_an_earlier_graphics_driver(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(m, "LOCAL", Path(folder)/"Local"):

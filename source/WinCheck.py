@@ -22,7 +22,7 @@ from drive import DrivePage
 from programs import Programs, program
 
 WORTH = 50      # MB of RAM that an app must use to be worth reducing
-BROWSERS = {"chrome.exe": "Chrome", "msedge.exe": "Edge", "whale.exe": "웨일", "brave.exe": "Brave", "firefox.exe": "Firefox"}
+BROWSERS = {"msedge.exe": "Edge", "whale.exe": "웨일"}      # the others are called like their program
 
 LATER, QUIET = "필요할 때 직접 열면 됩니다.", "앱을 열기 전까지 알림이 오지 않습니다."
 BROWSER = "브라우저를 처음 열 때 조금 느려질 뿐입니다."
@@ -186,13 +186,13 @@ class Report(NamedTuple):
 
 
 def counting(files, progress):
-    return lambda done: progress(f"파일 지우는 중 {done:,}/{len(files):,}")
+    return lambda done: progress(f"파일 지우는 중 {done:,}/{len(files):,}", done / len(files))
 
 
-def run_plan(files, plan, progress=lambda text: None):
+def run_plan(files, plan, progress=lambda text, share: None):
     """Do everything that was chosen. Whatever fails or has changed in the meantime is skipped."""
     changed, skipped = {"setting": [], "start": []}, 0
-    progress("설정 바꾸는 중")
+    progress("설정 바꾸는 중", 0)
     for group, change in (("setting", lambda row: tuning.change(row.key, True)),
                           ("start", lambda app: m.set_start_app(app, False))):
         for item in plan.get(group, ()):
@@ -201,14 +201,14 @@ def run_plan(files, plan, progress=lambda text: None):
                 changed[group].append(item)
             except (OSError, ValueError, subprocess.SubprocessError):
                 skipped += 1
-    progress("메모리 정리 중")
+    progress("메모리 정리 중", 0)
     minimized, free = plan.get("trim", ()), psutil.virtual_memory().available
     trimmed = trim_apps(minimized)
     ram = max(0, psutil.virtual_memory().available - free) if trimmed else 0
     closing, missed = close_apps(plan.get("close", ()))
     removed, freed = m.clean(files, counting(files, progress))
     remaining = m.scan()
-    progress("메모리 다시 측정 중")
+    progress("메모리 다시 측정 중", 1)
     return Report(removed, freed, changed["setting"], changed["start"], trimmed, ram, closing,
                   skipped + len(minimized) - trimmed + missed + len(files) - removed, remaining, usage())
 
@@ -238,7 +238,7 @@ def usage():
 
 
 class Worker(QThread):
-    progress = Signal(str)
+    progress = Signal(str, float)      # what is being done, and how much of it is
     counted = Signal(float, float)
 
     def run(self):
@@ -250,6 +250,15 @@ class Worker(QThread):
             self.cancelled = True
         except Exception as exc:
             self.failure = str(exc)
+
+
+def shown(place, path, stamp):
+    """What the list calls a file or folder, and where that is. The folder of a cache does not tell whose it is."""
+    app, _, profile = place.label.partition(" · ")
+    where = [profile, path.name] if place.kind == "cache" else [place.label]
+    if len(stamp) > 5:
+        where.append(f"파일 {stamp[5]:,}개")
+    return app + " 캐시" if place.kind == "cache" else path.name, "  ·  ".join(filter(None, where))
 
 
 class Option(NamedTuple):
@@ -316,7 +325,7 @@ class Dashboard(QWidget):
         self.done = False               # its result is shown
         self.allowed_windows = {}
         self.ready_windows = {}
-        self.browsing = set()           # browsers that are running, so that their cache cannot be deleted
+        self.browsing = set()           # browsers and apps that are running, so that their cache cannot be deleted
         self.programs = Programs()
         self.programs.changed.connect(self.dress)
         self.programs.changed.connect(self.summary)
@@ -335,6 +344,8 @@ class Dashboard(QWidget):
         self.app_rows = []
         self.counters = {}
         self.used = 0
+        self.video = {}                 # dedicated memory of every graphics card
+        self.tight = {}                 # which part of the PC is almost used up
         dashboard.home(self)
         self.admin_link.setVisible(not m.ADMIN)
 
@@ -349,7 +360,7 @@ class Dashboard(QWidget):
         self.search.textChanged.connect(self.filter_files)
         bar.addWidget(self.search, 1)
         self.file_filter = QComboBox()
-        for label, kind in [("모든 종류", ""), ("임시 파일", "temp"), ("브라우저 캐시", "cache"), ("오류 기록", "report")]:
+        for label, kind in [("모든 종류", ""), ("임시 파일", "temp"), ("브라우저·앱 캐시", "cache"), ("오류 기록", "report")]:
             self.file_filter.addItem(label, kind)
         self.file_filter.currentIndexChanged.connect(self.filter_files)
         bar.addWidget(self.file_filter)
@@ -384,6 +395,7 @@ class Dashboard(QWidget):
         self.startup = table(layout, ["앱 이름", "추천", "끄면 달라지는 점", "자동 실행"], 2)
         for column, width in ((0, 250), (1, 90), (3, 100)):
             self.startup.setColumnWidth(column, width)
+        self.startup.setItemDelegateForColumn(1, dashboard.Badge(self.startup))
         self.startup.setSelectionMode(QTableWidget.NoSelection)
         self.startup.setFocusPolicy(Qt.NoFocus)
         bar = self.bottom_bar(layout)
@@ -409,7 +421,7 @@ class Dashboard(QWidget):
         self.memory_guide = QLabel(objectName="guide")
         self.memory_guide.setWordWrap(True)
         layout.addWidget(self.memory_guide)
-        self.apps = table(layout, ["앱 이름", "PID", "CPU %", "RAM (MB)", "VRAM (MB)", "공유 (MB)", "창 상태", "실행"], 0,
+        self.apps = table(layout, ["앱 이름", "PID", "CPU %", "RAM", "VRAM", "공유", "창 상태", "실행"], 0,
                           range(1, 6))
         self.apps.setAccessibleName("메모리 사용량과 앱별 작업")
         self.apps.verticalHeader().setDefaultSectionSize(50)
@@ -417,7 +429,7 @@ class Dashboard(QWidget):
         for i, width in enumerate([90, 100, 125, 130, 125, 120, 238], 1):
             self.apps.setColumnWidth(i, width)
         for i in (3, 4, 5):
-            self.apps.setItemDelegateForColumn(i, dashboard.Number(self.apps))
+            self.apps.setItemDelegateForColumn(i, dashboard.Megabytes(self.apps))
         self.apps.sortItems(3, Qt.DescendingOrder)
         self.delta = QLabel(objectName="muted")
         self.delta.setTextFormat(Qt.PlainText)
@@ -489,7 +501,7 @@ class Dashboard(QWidget):
         return super().event(event)
 
     def resizeEvent(self, event):
-        self.stats.setVisible(self.height() >= 680)     # the menu goes first in a low window
+        self.stats.setVisible(self.height() >= 740)     # the menu goes first in a low window
 
     def page_changed(self, index):
         if index in (0, 3):
@@ -525,8 +537,9 @@ class Dashboard(QWidget):
 
     # Work in the background
 
-    def show_stage(self, title):
+    def show_stage(self, title, share=0):
         self.status.setText(title)
+        self.work_bar.setValue(round(100 * share))
         if self.callback in (self.overview, self.optimized):
             self.amount.setText(title + "…")
 
@@ -541,6 +554,7 @@ class Dashboard(QWidget):
             self.run_button.show()
             self.undo_button.hide()
             self.done = False
+            self.work_bar.setVisible(not looking)
         self.show_stage(title)
         self.outcome.setText("")
         self.outcome.setToolTip("")
@@ -559,6 +573,7 @@ class Dashboard(QWidget):
 
     def finished(self):
         self.spinner.stop()
+        self.work_bar.hide()
         dashboard.mark(self.refresh, "reload")
         self.refresh.setEnabled(False)
         self.files.setEnabled(True)
@@ -693,9 +708,11 @@ class Dashboard(QWidget):
             view.setText(f"{part}  ·  {size(sum(chosen or found))}" if count else "없음")
             view.setEnabled(bool(count) and ready)
             dashboard.flag(view, "quiet", not chosen)       # an amount that will stay
-        busy = sorted(self.browsing & {place.label.split(" · ")[0] for place, _, _ in self.rows if place.kind == "cache"})
-        self.groups["cache"][1].setText(f"{', '.join(busy)} 실행 중  ·  닫지 않으면 건너뜁니다" if busy else
-                                        "방문 기록과 로그인은 그대로입니다")
+        busy, note = sorted(self.browsing, key=str.casefold), self.groups["cache"][1]
+        more = f" 외 {len(busy) - 2}개" if len(busy) > 2 else ""
+        note.setText(f"{', '.join(busy[:2])}{more} 실행 중  ·  닫지 않으면 건너뜁니다" if busy else
+                     "방문 기록과 로그인은 그대로입니다")
+        note.setToolTip("실행 중: " + ", ".join(busy) if busy else "")
 
         empty = {"setting": "권장 설정이 모두 적용되어 있습니다", "start": "꺼도 되는 시작 앱이 없습니다",
                  "trim": "쓰지 않는 앱의 창을 최소화하면 여기에 나타납니다", "close": "앱을 골라 두면 창을 최소화했을 때 함께 닫습니다"}
@@ -731,7 +748,9 @@ class Dashboard(QWidget):
         else:
             self.caption.setText("지금 할 수 있는 최적화" if count else "검사 완료")
             self.amount.setText(f"{count}가지" if count else "할 일 없음")
-        self.note.setText(" ".join(notes) or "아래에서 더 고르거나, 드라이브에서 큰 폴더를 찾아보세요.")
+        left = sum(s[0] for _, _, s in self.rows) - sum(s[0] for _, _, s in selected)
+        self.note.setText((" ".join(notes) or "아래에서 더 고르거나, 드라이브에서 큰 폴더를 찾아보세요.")
+                          + (f"\n체크하지 않은 항목이 {size(left)} 더 있습니다." if left >= 100 << 20 else ""))
         self.note.setToolTip(self.note.text())
         self.undo_button.hide()
         self.run_button.show()
@@ -818,7 +837,9 @@ class Dashboard(QWidget):
                 ("드라이브 최적화", "SSD의 TRIM과 하드디스크 조각 모음은 Windows가 매주 알아서 합니다. 직접 실행할 수도 있습니다.",
                  "dfrgui.exe"),
                 ("업데이트 잔여 파일", "이전 Windows와 업데이트 파일은 Windows의 저장소 화면에서 안전하게 지울 수 있습니다.",
-                 "ms-settings:storagesense")]:
+                 "ms-settings:storagesense"),
+                ("쓰지 않는 앱", "Windows의 설치된 앱 화면에서 크기순으로 정렬해 큰 앱과 게임부터 지울 수 있습니다.",
+                 "ms-settings:appsfeatures")]:
             self.setting_rows.addWidget(dashboard.setting_row(title, note, opener(title, target)))
         self.setting_rows.addStretch()
         count, found = sum(row.recommended and not row.tuned for row in self.tunings), len(self.problems)
@@ -875,7 +896,7 @@ class Dashboard(QWidget):
         if not m.can_elevate():
             return self.error("관리자 계정으로 Windows에 로그인한 뒤 사용할 수 있습니다.")
         if QMessageBox.question(self, "관리자 권한으로 다시 열기",
-                "Windows 임시 폴더와 오류 덤프, 모든 사용자에게 적용되는 시작 앱, 최대 절전 모드, 위젯은 관리자 권한이 필요합니다.\n\n"
+                "Windows 임시 폴더와 오류 덤프, 모든 사용자에게 적용되는 시작 앱, 최대 절전 모드, 위젯은 관리자 권한이 필요합니다. 드라이브 분석도 더 빠르고, 지금은 읽지 못하는 폴더까지 셉니다.\n\n"
                 "WinCheck를 관리자 권한으로 다시 열까요?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
             return
         # The new process must unpack its own files instead of using those of this one.
@@ -906,8 +927,8 @@ class Dashboard(QWidget):
     def filter_files(self):
         kind = self.file_filter.currentData()
         search = self.search.text().strip().casefold()
-        self.visible_files = [i for i, (place, path, _) in enumerate(self.rows)
-                              if (not kind or place.kind == kind) and (not search or search in str(path).casefold())]
+        self.visible_files = [i for i, row in enumerate(self.rows) if (not kind or row[0].kind == kind)
+                              and (not search or search in f"{shown(*row)[0]} {row[1]}".casefold())]
         visible = set(self.visible_files)
         for i in range(len(self.rows)):
             self.files.setRowHidden(i, i not in visible)
@@ -937,13 +958,14 @@ class Dashboard(QWidget):
             self.disabled_groups.discard(place.kind)
         rows, self.scan_errors = result
         header = self.files.horizontalHeader()
-        key = (lambda row: row[1].name.casefold(), lambda row: row[2][0], lambda row: row[2][1],
-               lambda row: row[0].label)[header.sortIndicatorSection()]
+        key = (lambda row: shown(*row)[0].casefold(), lambda row: row[2][0], lambda row: row[2][1],
+               lambda row: shown(*row)[1])[header.sortIndicatorSection()]
         self.rows = sorted(sorted(rows, key=lambda row: -row[2][0]), key=key,     # the largest first among equals
                            reverse=header.sortIndicatorOrder() == Qt.DescendingOrder)
+        self.browsing = self.caching()
         self.files.blockSignals(True)
-        fill(self.files, [(path.name, size(s[0]), date(s[1]), place.label if len(s) == 5 else
-                           f"{place.label}  ·  파일 {s[5]:,}개") for place, path, s in self.rows], True)
+        names = [shown(*row) for row in self.rows]
+        fill(self.files, [(name, size(s[0]), date(s[1]), where) for (name, where), (_, _, s) in zip(names, self.rows)], True)
         icons = [dashboard.icon("file"), dashboard.icon("folder", dashboard.BLUE)]
         for i, (place, path, stamp) in enumerate(self.rows):
             self.files.item(i, 0).setIcon(icons[len(stamp) > 5])
@@ -1100,8 +1122,15 @@ class Dashboard(QWidget):
             except (psutil.Error, OSError):
                 continue
         self.ready_windows = {pid: windows[pid] for pid, path in self.allowed_windows.items() if path not in active}
-        self.browsing = {BROWSERS[name.lower()] for name, pid, *_ in self.app_rows
-                         if name.lower() in BROWSERS and self.processes[pid].is_running()}
+        self.browsing = self.caching()
+
+    def caching(self):
+        """Which of the browsers and apps whose cache was found are running."""
+        labels = {label.casefold(): label for label in
+                  {place.label.split(" · ")[0] for place, _, _ in self.rows if place.kind == "cache"}}
+        return {labels[name] for program, pid, *_ in self.app_rows
+                if (name := BROWSERS.get(program.lower(), program[:-4]).casefold()) in labels
+                and self.processes[pid].is_running()}
 
     def resting_apps(self):
         """Apps of which every window is minimized, with the processes that own the windows."""
@@ -1130,6 +1159,9 @@ class Dashboard(QWidget):
         self.cards[0].setToolTip("검사 시점의 CPU 사용률")
         self.cards[1].setText(f"{ram.percent}%")
         self.cards[1].setToolTip(f"메모리 사용량 {size(self.used)} / {size(ram.total)}")
+        self.judge("CPU 바쁨", 0, cpu, 100)
+        self.judge("RAM 부족", 1, self.used, ram.total)
+        self.video = {str(key): capacity for key, (_, capacity) in devices.items()}
         previous = self.selector.currentData()
         self.selector.blockSignals(True)
         self.selector.clear()
@@ -1142,6 +1174,13 @@ class Dashboard(QWidget):
         self.selector.setVisible(len(devices) > 1)
         self.show_gpu()
         self.metrics_disk()
+
+    def judge(self, trouble, row, used, total):
+        """Fill the bar of a row of the side, and say above it what the PC lacks most."""
+        self.tight[trouble] = dashboard.show_share(self.meters[row], used, total)
+        found = next((name for name in ("공간 부족", "RAM 부족", "VRAM 부족", "CPU 바쁨") if self.tight.get(name)), "")
+        self.verdict.setText(found or "여유 있음")
+        dashboard.flag(self.verdict, "low", bool(found))
 
     def gpu_id(self):
         key = self.selector.currentData()
@@ -1167,6 +1206,8 @@ class Dashboard(QWidget):
         scope = "합계" if key is None else f"장치 {self.selector.currentIndex()}"
         self.cards[2].setText("측정 불가" if not total else size(total[0]+total[1]))
         self.cards[2].setToolTip("측정값 없음" if not total else f"{scope} · 전용 VRAM {size(total[0])} · 공유 RAM {size(total[1])}")
+        capacity = [self.video[str(key)]] if key is not None else self.video.values()
+        self.judge("VRAM 부족", 2, total[0] if total else 0, sum(filter(None, capacity)))     # some cards do not tell
         self.memory = (self.used, *total) if total else (self.used,)
         self.delta.setText(f"PC 전체에서 RAM {size(self.used)}" + (
             f"  ·  전용 VRAM {size(total[0])}  ·  공유 {size(total[1])} 사용 중" if total else
@@ -1319,6 +1360,7 @@ class Dashboard(QWidget):
             self.cards[3].setText("디스크 측정 불가")
             return
         self.cards[3].setText(size(free))
+        self.judge("공간 부족", 3, disk.total - free, disk.total)
         self.cards[3].setToolTip(f"시스템 드라이브 여유 공간 {size(free)} / {size(disk.total)}")
 
 
