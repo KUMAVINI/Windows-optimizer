@@ -460,9 +460,13 @@ def home(window):
     window.undo_button.setToolTip("방금 바꾼 Windows 설정과 시작 앱을 원래대로 돌립니다. 지운 파일은 돌아오지 않습니다.")
     window.undo_button.clicked.connect(window.take_back)
     window.undo_button.hide()
+    actions = QVBoxLayout()
+    row.addLayout(actions)
     for press in (window.run_button, window.undo_button):
         press.setCursor(Qt.PointingHandCursor)
-        row.addWidget(press)
+        actions.addWidget(press)
+    window.light_button = button(actions, "경량 모드", window.light_mode)
+    window.light_button.setToolTip("파일 삭제나 앱 종료 없이 시각 효과, 시작 앱과 RAM 관리 항목을 선택합니다.")
 
     rows, header, window.heading = section("파일 정리", 3)
     window.admin_link = link("시스템 파일도 찾기", window.reopen_as_admin, False)

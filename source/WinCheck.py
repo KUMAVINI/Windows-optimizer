@@ -11,9 +11,10 @@ from typing import NamedTuple
 import psutil
 from PySide6.QtCore import QEvent, QFileInfo, QLibraryInfo, QPoint, QSettings, Qt, QThread, QTimer, QTranslator, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QScrollArea, QStackedWidget, QTableWidget, QVBoxLayout, QWidget)
 import dashboard
+import performance
 import gpu
 import maintenance as m
 import tuning
@@ -183,6 +184,7 @@ class Report(NamedTuple):
     skipped: int
     files: tuple            # what is left
     usage: tuple
+    baseline: tuple = ()
 
 
 def counting(files, progress):
@@ -206,11 +208,26 @@ def run_plan(files, plan, progress=lambda text, share: None):
     trimmed = trim_apps(minimized)
     ram = max(0, psutil.virtual_memory().available - free) if trimmed else 0
     closing, missed = close_apps(plan.get("close", ()))
-    removed, freed = m.clean(files, counting(files, progress))
-    remaining = m.scan()
+    if plan.get("light"):
+        removed = freed = 0
+        remaining = None
+    else:
+        removed, freed = m.clean(files, counting(files, progress))
+        remaining = m.scan()
     progress("메모리 다시 측정 중", 1)
     return Report(removed, freed, changed["setting"], changed["start"], trimmed, ram, closing,
                   skipped + len(minimized) - trimmed + missed + len(files) - removed, remaining, usage())
+
+
+def run_light(plan, progress):
+    cpu = psutil.cpu_percent(interval=.55)
+    ram = psutil.virtual_memory()
+    skipped = 0
+    if ram.percent < 85:
+        skipped = len(plan["trim"])
+        plan = dict(plan, trim=[])
+    report = run_plan([], dict(plan, light=True), progress)
+    return report._replace(baseline=(cpu, ram.available), skipped=report.skipped + skipped)
 
 
 def usage():
@@ -418,6 +435,16 @@ class Dashboard(QWidget):
         self.selector.setMinimumWidth(320)
         self.selector.hide()
         bar.addWidget(self.selector)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        self.focus = performance.Focus()
+        self.focus_timer = QTimer(self, interval=1500)
+        self.focus_timer.timeout.connect(self.check_focus)
+        self.focus_button = button(controls, "집중 모드", self.toggle_focus)
+        button(controls, "5초 부하 비교", self.compare_load)
+        self.focus_note = QLabel("최소화한 앱의 CPU 우선순위를 일시적으로 낮춥니다.", objectName="muted")
+        self.focus_note.setWordWrap(True)
+        controls.addWidget(self.focus_note, 1)
         self.memory_guide = QLabel(objectName="guide")
         self.memory_guide.setWordWrap(True)
         layout.addWidget(self.memory_guide)
@@ -544,6 +571,7 @@ class Dashboard(QWidget):
             self.amount.setText(title + "…")
 
     def job(self, task, callback, title):
+        self.light_button.setEnabled(False)
         self.callback = callback
         if callback in (self.overview, self.optimized):
             looking = callback == self.overview
@@ -572,6 +600,7 @@ class Dashboard(QWidget):
         self.worker.start()
 
     def finished(self):
+        self.light_button.setEnabled(True)
         self.spinner.stop()
         self.work_bar.hide()
         dashboard.mark(self.refresh, "reload")
@@ -606,6 +635,10 @@ class Dashboard(QWidget):
                 self.worker.finished.connect(self.close)
             self.status.setText("검사를 멈추고 닫는 중…" if reading else "작업이 끝난 뒤 닫아 주세요.")
             return event.ignore()
+        self.focus.restore()
+        if self.focus.changed:
+            if QMessageBox.question(self, "복원 실패", "일부 앱의 CPU 우선순위를 복원하지 못했습니다. 그대로 종료할까요?") != QMessageBox.Yes:
+                return event.ignore()
         self.settings.setValue("window", self.saveGeometry())
 
     def reload(self):
@@ -632,7 +665,8 @@ class Dashboard(QWidget):
         files, metrics, self.problems = result
         self.load_startup()
         self.show_settings()
-        self.display_files(files)
+        if files is not None:
+            self.display_files(files)
         self.metrics(metrics)
 
     # The first page
@@ -752,10 +786,73 @@ class Dashboard(QWidget):
         self.note.setText((" ".join(notes) or "아래에서 더 고르거나, 드라이브에서 큰 폴더를 찾아보세요.")
                           + (f"\n체크하지 않은 항목이 {size(left)} 더 있습니다." if left >= 100 << 20 else ""))
         self.note.setToolTip(self.note.text())
+        self.light_button.show()
         self.undo_button.hide()
         self.run_button.show()
         self.run_button.setEnabled(bool(selected or count))
         self.run_button.setText("한 번에 최적화" if selected or count else "완료")
+
+    def light_options(self, percent):
+        effects = {"animation", "transparency", "widgets", "recording"}
+        for group in ("setting", "start", "trim"):
+            if group == "trim" and percent < 85:
+                continue
+            for option in self.options(group):
+                if group == "setting" and option.targets[0].key not in effects:
+                    continue
+                if group == "start" and not option.default:
+                    continue
+                if self.choices.get(group, True) and self.choices.get(option.key, True):
+                    yield group, option
+
+    def light_mode(self):
+        if self.worker.isRunning() or not self.refresh.isEnabled():
+            return
+        self.refresh_targets()
+        ram = psutil.virtual_memory()
+        options = list(self.light_options(ram.percent))
+        if not options:
+            QMessageBox.information(self, "경량 모드", f"RAM 사용률 {ram.percent:.0f}% · 적용할 항목이 없습니다.\n"
+                                    "RAM 사용률이 85% 이상일 때만 최소화한 앱을 제안합니다.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("경량 모드")
+        dialog.resize(550, 440)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"RAM {ram.percent:.0f}% 사용 중  ·  사용 가능 {size(ram.available)}"))
+        info = QLabel("파일 삭제나 앱 종료 없이 선택한 작업만 적용합니다. 시작 앱 변경은 다음 로그인부터 적용됩니다. "
+                      "RAM 정리 후 앱을 다시 열면 일시적으로 느려질 수 있습니다.")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        content = QWidget()
+        rows = QVBoxLayout(content)
+        checks = []
+        for group, option in options:
+            action = {"setting": "설정", "start": "자동 시작 끄기", "trim": "RAM 줄이기"}[group]
+            check = QCheckBox(f"{action}  ·  {option.title.replace('&', '&&')}")
+            check.setChecked(True)
+            check.setToolTip(option.note)
+            rows.addWidget(check)
+            checks.append(check)
+        rows.addStretch()
+        area.setWidget(content)
+        layout.addWidget(area)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("선택 적용")
+        buttons.button(QDialogButtonBox.Cancel).setText("취소")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec()
+        plan = {"setting": [], "start": [], "trim": []}
+        for check, (group, option) in zip(checks, options):
+            if check.isChecked():
+                plan[group].extend(option.targets)
+        dialog.deleteLater()
+        if accepted and any(plan.values()):
+            self.job(lambda: run_light(plan, self.worker.progress.emit), self.optimized, "경량 모드 적용 중")
 
     def optimize(self):
         files = self.checked(self.files, self.rows)
@@ -773,6 +870,12 @@ class Dashboard(QWidget):
             (report.trimmed, f"앱 {report.trimmed}개 RAM 정리" + (f" ({size(report.ram)})" if report.ram else "")),
             (report.closing, f"창 {report.closing}개에 닫기 요청"),
             (report.skipped, f"사용 중이거나 바뀐 {report.skipped}건 제외")] if number]
+        if report.baseline:
+            cpu, available = report.baseline
+            now, memory = report.usage[:2]
+            self.show_result("경량 모드 결과", f"여유 RAM {size(available)} → {size(memory.available)}",
+                             f"CPU {cpu:.1f}% → {now:.1f}% (순간 측정)  ·  " + ("  ·  ".join(parts) or "변경 없음"))
+            return
         self.show_result("최적화를 마쳤습니다", f"{size(report.freed)} 확보" if report.freed else "완료",
                          "  ·  ".join(parts) or "바뀐 것이 없습니다.")
 
@@ -784,6 +887,7 @@ class Dashboard(QWidget):
         self.note.setToolTip(note)
         self.run_button.setText("완료")
         self.run_button.setEnabled(False)
+        self.light_button.setVisible(not any(self.undo))
         self.undo_button.setVisible(any(self.undo))
         self.run_button.setVisible(not any(self.undo))
 
@@ -1087,6 +1191,95 @@ class Dashboard(QWidget):
             self.error("\n".join(failed))
 
     # Apps and memory
+
+    def compare_load(self):
+        if not self.worker.isRunning():
+            self.job(performance.sample, self.show_load, "시스템 부하 측정 중 · 약 5초")
+
+    def show_load(self, current):
+        try:
+            last = performance.describe(json.loads(self.settings.value("loadBaseline", "")))
+        except (ValueError, KeyError, TypeError):
+            last = "저장한 측정값이 없습니다."
+        box = QMessageBox(self)
+        box.setWindowTitle("5초 평균 부하")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f"저장한 기준\n{last}\n\n이번 측정\n{performance.describe(current)}")
+        box.setInformativeText("같은 앱을 켜고 부팅 후 비슷한 시간에 비교하세요. 기준은 다음 실행에도 유지됩니다.")
+        save = box.addButton("이번 값을 기준으로 저장", QMessageBox.AcceptRole)
+        box.addButton("닫기", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == save:
+            self.settings.setValue("loadBaseline", json.dumps(current))
+        box.deleteLater()
+
+    def toggle_focus(self):
+        if self.focus.changed:
+            self.check_focus(stop=True)
+            return
+        self.refresh_targets()
+        paths = self.resting_apps()
+        if not paths:
+            return QMessageBox.information(self, "집중 모드", "대상 앱의 모든 창을 최소화하세요. 새 앱은 다시 검사 후 표시됩니다.")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("집중 모드")
+        layout = QVBoxLayout(dialog)
+        note = QLabel("선택한 앱의 현재 보통 우선순위 프로세스만 낮춥니다. 창을 열면 복원됩니다. "
+                      "통화, 녹화, 렌더링 등 지연에 민감한 앱은 제외하세요.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        content = QWidget()
+        rows = QVBoxLayout(content)
+        checks = {}
+        ram = self.app_memory()
+        for path in sorted(paths, key=lambda p: -ram.get(p, 0)):
+            check = QCheckBox(f"{Path(path).name.replace('&', '&&')}  ·  {ram.get(path, 0):,.0f} MB")
+            check.setToolTip(path)
+            rows.addWidget(check)
+            checks[path] = check
+        rows.addStretch()
+        area.setWidget(content)
+        layout.addWidget(area)
+        button(layout, "선택한 앱 우선순위 낮추기", dialog.accept, True)
+        dialog.resize(480, 350)
+        accepted = dialog.exec()
+        chosen = {path for path, check in checks.items() if check.isChecked()}
+        dialog.deleteLater()
+        if accepted and chosen:
+            self.refresh_targets()
+            self.focus.lower(chosen & self.resting_apps().keys(), self.processes.values())
+            self.check_focus()
+            if not self.focus.changed:
+                self.focus_note.setText("변경 가능한 프로세스가 없습니다. 창 상태와 권한을 확인하세요.")
+
+    def check_focus(self, stop=False):
+        keep = set()
+        if not stop:
+            managed = set(self.focus.changed.values())
+            active = set()
+            for pid, handles in window_map(include_dialogs=True).items():
+                try:
+                    path = psutil.Process(pid).exe()
+                except (psutil.Error, OSError):
+                    continue
+                if path in managed:
+                    if all(ct.windll.user32.IsIconic(wt.HWND(h)) for h in handles):
+                        keep.add(path)
+                    else:
+                        active.add(path)
+            keep -= active
+        self.focus.restore(keep)
+        count = len(self.focus.changed)
+        self.focus_button.setText("집중 모드 해제" if count else "집중 모드")
+        if count:
+            self.focus_timer.start()
+            self.focus_note.setText(f"프로세스 {count}개 복원 재시도 필요" if stop else
+                                    f"프로세스 {count}개 관리 중 · 창을 다시 열면 해당 앱은 해제됩니다.")
+        else:
+            self.focus_timer.stop()
+            self.focus_note.setText("집중 모드 종료 · 관리 중인 프로세스 없음")
 
     def check_windows(self):
         """Notice when an app was minimized or restored."""
