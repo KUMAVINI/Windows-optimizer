@@ -2,17 +2,15 @@
 
 Windows를 가볍게 유지하는 한국어 데스크톱 앱입니다. 버튼 하나로 오래된 임시 파일을 지우고, Windows 설정과 시작 앱과 메모리를 함께 최적화합니다. 드라이브에서 공간을 많이 쓰는 폴더와 파일을 찾아 지울 수도 있습니다.
 
-**[WinCheck-Focus.exe 다운로드](https://github.com/KUMAVINI/Windows-optimizer/raw/refs/heads/main/WinCheck-Focus.exe)** · [집중 모드 버전 SHA-256](./WinCheck-Focus.exe.sha256) · 경량 모드와 집중 모드 포함
-
 **[WinCheck.exe 다운로드](https://github.com/KUMAVINI/Windows-optimizer/raw/refs/heads/main/WinCheck.exe)** · [SHA-256 확인](./WinCheck.exe.sha256) · [빌드 방법](./source/BUILD.md)
 
-Windows x64용 단일 실행 파일입니다. Python이나 Rust를 별도로 설치할 필요가 없습니다. Windows 11 x64에서 테스트했습니다. 코드 서명이 없어서 처음 실행할 때 Windows가 경고를 표시할 수 있습니다.
+경량 모드와 집중 모드를 모두 포함한 Windows x64용 단일 실행 파일입니다. Python이나 Rust를 별도로 설치할 필요가 없습니다. Windows 11 x64에서 테스트했습니다. 코드 서명이 없어서 처음 실행할 때 Windows가 경고를 표시할 수 있습니다.
 
 ![예시 데이터로 표시한 한 번에 최적화 화면](./source/preview.png)
 
 ## 집중 모드와 부하 비교
 
-새 빌드 **WinCheck-Focus.exe**에서 **메모리 → 집중 모드**를 여세요. 창을 모두 최소화한 앱을 직접 선택하면 같은 실행 경로와 사용자에 속한 현재 프로세스 중 보통 우선순위인 것만 보통 이하로 낮춥니다. CPU 경합 때 다른 작업이 먼저 실행되도록 돕습니다. CPU 사용률이나 메모리를 제한하지 않습니다. 통화·녹화 앱은 제외하세요.
+**WinCheck.exe**에서 **메모리 → 집중 모드**를 여세요. 창을 모두 최소화한 앱을 직접 선택하면 같은 실행 경로와 사용자에 속한 현재 프로세스 중 보통 우선순위인 것만 보통 이하로 낮춥니다. CPU 경합 때 다른 작업이 먼저 실행되도록 돕습니다. CPU 사용률이나 메모리를 제한하지 않습니다. 통화·녹화 앱은 제외하세요.
 
 약 1.5초마다 창 상태를 확인하며 창을 복원하거나 모두 닫으면 해당 앱 관리를 끝냅니다. 해제 버튼과 WinCheck 정상 종료 시에도 복원합니다. 강제 종료 시에는 대상 앱을 다시 시작해야 할 수 있습니다.
 
